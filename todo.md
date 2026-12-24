@@ -412,12 +412,15 @@ with the engine worker and `tpt_lattice_wasm_bg.wasm` asset. Run `npm run dev` t
 - [x] Broadcast lag: a connection that falls more than `HUB_CAPACITY` (16,384) ops behind is
       disconnected with a log line, and resyncs from a fresh snapshot on reconnect. The buffer was
       1,024 before, which was small enough to hit during a large replay.
-- [ ] **Critical:** concurrent row insert and cell write diverge. `SetCell`/`DeleteCell` address
-      integer coordinates, which are resolved against each replica's layout at apply time. A row
-      inserted concurrently moves the target onto a different row on the other replica. Reproduced by
-      the ignored test `concurrent_insert_row_and_cell_write_diverge`. Fix: address cell ops by the
-      stable row/column ULIDs. This changes the wire protocol, so the frontend `Op` types and
-      existing logs need a migration.
+- [x] **Critical:** concurrent row insert and cell write diverged. Cell ops addressed integer
+      coordinates, which were resolved against each replica's layout. Cell ops now carry a stable
+      `addr` (column id, row id). `addr` is optional, so ops from older clients still apply by
+      coordinate. Writes into a deleted row or column are dropped, so a delete and a concurrent
+      write converge in either order. Wasm writes are authored through `CrdtStore::set_cell` and
+      `delete_cell`, which tick the clock. Previously they reused the current clock, so two
+      consecutive local writes to one cell had equal precedence. Covered by
+      `concurrent_insert_row_and_cell_write_converge`, `write_and_delete_of_same_row_converge_in_either_order`,
+      `legacy_ops_without_addr_still_apply_by_coordinate`, and a 40-seed randomized convergence check.
 - [ ] On-disk log is never compacted. The file grows with every edit, and the startup fold applies
       each structural op with a full layout rebuild. Rewrite the log as a snapshot once it passes a
       size threshold.

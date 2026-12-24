@@ -41,9 +41,16 @@ export type VectorClock = Record<number, number>;
 
 // Mirrors the Rust `Op` enum (externally tagged). The `cell` field is the packed
 // `CellId` bits (a number), not an A1 string — clients relay ops opaquely.
+export interface CellAddr {
+  col: string;
+  row: string;
+}
+
 export type Op =
-  | { SetCell: { cell: number; value: CellValue; clock: VectorClock; actor: number } }
-  | { DeleteCell: { cell: number; clock: VectorClock; actor: number } }
+  // `addr` (column id, row id) is the stable target and is authoritative when present;
+  // `cell` is the author's coordinate. Ops from older clients omit `addr`.
+  | { SetCell: { cell: number; addr?: CellAddr; value: CellValue; clock: VectorClock; actor: number } }
+  | { DeleteCell: { cell: number; addr?: CellAddr; clock: VectorClock; actor: number } }
   | { InsertRow: { id: string; after: string | null; clock: VectorClock; actor: number } }
   | { InsertColumn: { id: string; after: string | null; clock: VectorClock; actor: number } }
   | { DeleteRow: { id: string; clock: VectorClock; actor: number } }

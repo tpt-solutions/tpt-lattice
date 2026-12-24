@@ -80,13 +80,29 @@ impl VectorClock {
     }
 }
 
+/// The stable address of a cell: the ids of its column and row.
+///
+/// Cell ops carry this so every replica writes the same cell, whatever its
+/// layout looked like when the op was authored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellAddr {
+    /// Column id.
+    pub col: Ulid,
+    /// Row id.
+    pub row: Ulid,
+}
+
 /// A single replicated mutation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Op {
     /// Set a cell to a value.
     SetCell {
-        /// Target cell.
+        /// Target cell, as the author saw it. Display only when `addr` is set.
         cell: CellId,
+        /// Stable address. Authoritative when present; absent on ops from
+        /// clients that predate addressing, which fall back to `cell`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        addr: Option<CellAddr>,
         /// New value.
         value: CellValue,
         /// Causal timestamp.
@@ -96,8 +112,11 @@ pub enum Op {
     },
     /// Clear a cell.
     DeleteCell {
-        /// Target cell.
+        /// Target cell, as the author saw it. Display only when `addr` is set.
         cell: CellId,
+        /// Stable address. Authoritative when present (see `SetCell::addr`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        addr: Option<CellAddr>,
         /// Causal timestamp.
         clock: VectorClock,
         /// Authoring actor.
@@ -256,8 +275,10 @@ impl CrdtStore {
     /// Author a `SetCell` op for `cell` and apply it locally.
     pub fn set_cell(&mut self, cell: CellId, value: CellValue) -> Op {
         let clock = self.clock.tick(self.actor);
+        let addr = Some(self.addr_of(cell));
         let op = Op::SetCell {
             cell,
+            addr,
             value,
             clock,
             actor: self.actor,
@@ -269,8 +290,10 @@ impl CrdtStore {
     /// Author a `DeleteCell` op and apply it locally.
     pub fn delete_cell(&mut self, cell: CellId) -> Op {
         let clock = self.clock.tick(self.actor);
+        let addr = Some(self.addr_of(cell));
         let op = Op::DeleteCell {
             cell,
+            addr,
             clock,
             actor: self.actor,
         };
@@ -364,6 +387,28 @@ impl CrdtStore {
         (self.col_ulid(c), self.row_ulid(r))
     }
 
+    /// The stable address of the cell currently at coordinate `cell`.
+    fn addr_of(&self, cell: CellId) -> CellAddr {
+        let (col, row) = self.ulid_key(cell);
+        CellAddr { col, row }
+    }
+
+    /// The `(column id, row id)` key an op targets. A stable address is
+    /// authoritative; the coordinate is only a fallback for legacy ops.
+    fn resolve_key(&self, cell: CellId, addr: Option<CellAddr>) -> (Ulid, Ulid) {
+        match addr {
+            Some(a) => (a.col, a.row),
+            None => self.ulid_key(cell),
+        }
+    }
+
+    /// Whether a cell lies in a deleted row or column. Writes there are dropped,
+    /// so a delete and a concurrent write to the same row converge in either
+    /// order, rather than the write resurrecting a cell in a deleted row.
+    fn is_dead(&self, key: (Ulid, Ulid)) -> bool {
+        self.col_deletes.contains(&key.0) || self.row_deletes.contains(&key.1)
+    }
+
     /// Integer coordinate that currently displays a given row/column id.
     fn row_index(&self, ru: Ulid) -> u64 {
         if let Some(p) = self.rows.iter().position(|&x| x == ru) {
@@ -398,17 +443,19 @@ impl CrdtStore {
         let prec = precedence(&op);
         let source = op.clone();
         match op {
-            Op::SetCell { cell, value, .. } => {
-                let key = self.ulid_key(cell);
-                if self.cell_clock.get(&key).map_or(true, |c| prec >= *c) {
+            Op::SetCell {
+                cell, value, addr, ..
+            } => {
+                let key = self.resolve_key(cell, addr);
+                if !self.is_dead(key) && self.cell_clock.get(&key).map_or(true, |c| prec >= *c) {
                     self.cells.insert(key, value);
                     self.cell_clock.insert(key, prec);
                     self.cell_ops.insert(key, source);
                 }
             }
-            Op::DeleteCell { cell, .. } => {
-                let key = self.ulid_key(cell);
-                if self.cell_clock.get(&key).map_or(true, |c| prec >= *c) {
+            Op::DeleteCell { cell, addr, .. } => {
+                let key = self.resolve_key(cell, addr);
+                if !self.is_dead(key) && self.cell_clock.get(&key).map_or(true, |c| prec >= *c) {
                     self.cells.remove(&key);
                     self.cell_clock.insert(key, prec);
                     self.cell_ops.insert(key, source);
@@ -500,12 +547,14 @@ impl CrdtStore {
                     value, clock, actor, ..
                 } => ops.push(Op::SetCell {
                     cell,
+                    addr: Some(CellAddr { col: cu, row: ru }),
                     value: value.clone(),
                     clock: clock.clone(),
                     actor: *actor,
                 }),
                 Op::DeleteCell { clock, actor, .. } => ops.push(Op::DeleteCell {
                     cell,
+                    addr: Some(CellAddr { col: cu, row: ru }),
                     clock: clock.clone(),
                     actor: *actor,
                 }),
@@ -627,12 +676,17 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_rebuilds_identical_state_after_random_concurrent_history() {
-        // Three replicas make random edits, including structural ones. Every op
-        // is delivered to all replicas before the next edit, so they see one
-        // shared order. Concurrent structural edits that race a cell write
-        // currently diverge; see `concurrent_insert_row_and_cell_write_diverge`.
-        let mut seed: u64 = 0x5eed;
+    fn snapshot_rebuilds_identical_state_after_random_concurrent_histories() {
+        for seed in 0..40u64 {
+            check_random_history(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5eed);
+        }
+    }
+
+    fn check_random_history(initial_seed: u64) {
+        // Three replicas make random edits, including structural ones. Each op
+        // is delivered to the others at random later points, so ops arrive out
+        // of order and concurrently.
+        let mut seed: u64 = initial_seed;
         let mut rnd = move |n: u64| {
             seed = seed
                 .wrapping_mul(6364136223846793005)
@@ -640,6 +694,7 @@ mod tests {
             (seed >> 33) % n
         };
         let mut replicas: Vec<CrdtStore> = (1..=3).map(CrdtStore::new).collect();
+        let mut pending: Vec<(usize, Op)> = Vec::new();
         for _ in 0..600 {
             let author = rnd(3) as usize;
             let op = match rnd(9) {
@@ -653,11 +708,22 @@ mod tests {
                 7 => replicas[author].insert_column_at(Some(rnd(5))),
                 _ => replicas[author].delete_column_at(rnd(5)),
             };
-            for (other, replica) in replicas.iter_mut().enumerate() {
+            for other in 0..replicas.len() {
                 if other != author {
-                    replica.apply(op.clone());
+                    pending.push((other, op.clone()));
                 }
             }
+            // Deliver a random pending op now and then, so the order is scrambled.
+            if !pending.is_empty() && rnd(2) == 0 {
+                let i = rnd(pending.len() as u64) as usize;
+                let (to, op) = pending.swap_remove(i);
+                replicas[to].apply(op);
+            }
+        }
+        while !pending.is_empty() {
+            let i = rnd(pending.len() as u64) as usize;
+            let (to, op) = pending.swap_remove(i);
+            replicas[to].apply(op);
         }
         // Replicas converge (the baseline the snapshot must match).
         assert_eq!(observed(&replicas[0]), observed(&replicas[1]));
@@ -680,14 +746,11 @@ mod tests {
         assert_eq!(observed(&fresh), observed(&replicas[0]));
     }
 
-    /// Known bug: cell ops address integer coordinates, which are resolved
-    /// against each replica's layout when the op is applied. A row inserted
-    /// concurrently moves the coordinate onto a different row on the other side.
-    /// Fix by addressing cell ops with the stable row/column ids, which is a
-    /// wire-protocol change. Run with `--ignored` to see the failure.
+    /// Regression: a row inserted concurrently with a cell write must not move
+    /// the write onto a different row on the other replica. Cell ops carry the
+    /// stable row/column ids, so both replicas write the same cell.
     #[test]
-    #[ignore = "known bug: concurrent row insert + cell write diverge"]
-    fn concurrent_insert_row_and_cell_write_diverge() {
+    fn concurrent_insert_row_and_cell_write_converge() {
         let mut a = CrdtStore::new(1);
         let mut b = CrdtStore::new(2);
         let ins = a.insert_row_at(None);
@@ -695,6 +758,34 @@ mod tests {
         a.apply(set);
         b.apply(ins);
         assert_eq!(observed(&a), observed(&b));
+    }
+
+    #[test]
+    fn write_and_delete_of_same_row_converge_in_either_order() {
+        // Replica A writes into row 0, then deletes that row. Replica B
+        // applies the same two ops in the opposite order.
+        let mut a = CrdtStore::new(1);
+        let mut b = CrdtStore::new(2);
+        let set = a.set_cell(CellId::from_rc(0, 0), CellValue::Number(9.0));
+        let del = a.delete_row_at(0);
+        b.apply(del.clone());
+        b.apply(set.clone());
+        assert_eq!(observed(&a), observed(&b));
+        assert!(a.iter_cells().is_empty());
+    }
+
+    #[test]
+    fn legacy_ops_without_addr_still_apply_by_coordinate() {
+        let mut a = CrdtStore::new(1);
+        let legacy = Op::SetCell {
+            cell: CellId::from_rc(2, 3),
+            addr: None,
+            value: CellValue::Number(4.0),
+            clock: a.clock().clone(),
+            actor: 1,
+        };
+        a.apply(legacy);
+        assert_eq!(a.get_cell(CellId::from_rc(2, 3)), CellValue::Number(4.0));
     }
 
     #[test]

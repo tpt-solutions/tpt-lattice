@@ -392,17 +392,8 @@ impl LatticeEngine {
             Request::SetCell { cell, value } => match CellId::try_from_a1(&cell) {
                 Ok(id) => {
                     let s = state.sheets.get_mut(&active).unwrap();
-                    let clock = s.crdt.clock().clone();
-                    let actor = s.crdt.actor();
-                    let v = value.clone();
-                    let op = Op::SetCell {
-                        cell: id,
-                        value,
-                        clock,
-                        actor,
-                    };
-                    s.engine.set_value(id, v);
-                    s.crdt.apply(op.clone());
+                    s.engine.set_value(id, value.clone());
+                    let op = s.crdt.set_cell(id, value);
                     s.outbox.push(op);
                     Response::Ok
                 }
@@ -478,14 +469,7 @@ impl LatticeEngine {
             Request::DeleteCell { cell } => match CellId::try_from_a1(&cell) {
                 Ok(id) => {
                     let s = state.sheets.get_mut(&active).unwrap();
-                    let clock = s.crdt.clock().clone();
-                    let actor = s.crdt.actor();
-                    let op = Op::DeleteCell {
-                        cell: id,
-                        clock,
-                        actor,
-                    };
-                    s.crdt.apply(op.clone());
+                    let op = s.crdt.delete_cell(id);
                     s.outbox.push(op);
                     // Re-materialize the evaluator from the CRDT.
                     s.rematerialize();
@@ -798,6 +782,7 @@ pub fn set_cells_json(engine: &LatticeEngine, cells_json: &str) -> String {
             s.engine.set_value(id, value.clone());
             s.crdt.apply(Op::SetCell {
                 cell: id,
+                addr: None,
                 value,
                 clock,
                 actor,
@@ -880,6 +865,7 @@ fn restore_snapshot(sheet: &mut SheetState, snap: &Snapshot) {
         let actor = crdt.actor();
         crdt.apply(Op::SetCell {
             cell: *id,
+            addr: None,
             value: v.clone(),
             clock,
             actor,
@@ -921,6 +907,7 @@ fn rebuild_crdt(engine: &Evaluator, actor: ActorId) -> CrdtStore {
         let clock = crdt.clock().clone();
         crdt.apply(Op::SetCell {
             cell: id,
+            addr: None,
             value: v,
             clock,
             actor,
