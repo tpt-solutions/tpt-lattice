@@ -1,17 +1,16 @@
 //! # tpt-lattice-server
 //!
-//! A WebSocket sync server that relays TPT Lattice ops between peers. This is the
-//! "dumb" relay from the spec: the CRDT on each client guarantees convergence
-//! once every op has been delivered. The server retains a per-document op
-//! history and replays it to each new connection so late joiners / reconnecting
-//! peers converge.
+//! A WebSocket sync server that relays TPT Lattice ops between peers. The CRDT
+//! on each client guarantees convergence once every op has been delivered. The
+//! server also keeps each document's CRDT state, and sends a snapshot of it to
+//! each new connection so late joiners and reconnecting peers converge.
 //!
 //! ## Security posture
 //!
 //! The server supports, via [`ServerConfig`]:
 //!
 //! - **Per-document rooms** — each `?room=` (or the implicit `"default"` room)
-//!   gets its own broadcast hub and history, so clients no longer share a single
+//!   gets its own broadcast hub and state, so clients no longer share a single
 //!   global document.
 //! - **Token auth** — when [`ServerConfig::auth_token`] is set, every upgrade
 //!   must carry a matching `?token=`.
@@ -23,10 +22,10 @@
 //! - **Message size + rate limits** — a per-message cap and a per-connection
 //!   rate limit protect against resource exhaustion.
 //! - **Durable persistence** — when [`ServerConfig::persistence_dir`] is set,
-//!   each room's full op log is appended to disk (survives restarts) and every
-//!   new connection replays that complete log. Nothing is truncated, so a late
-//!   joiner never silently misses earlier ops. Without a persistence dir the
-//!   replay buffer is kept in memory and is not truncated either.
+//!   each room's full op log is appended to disk and folded back into the room's
+//!   state on startup, so state survives restarts. New connections are sent a
+//!   snapshot of the state rather than the raw log, so reconnect cost tracks the
+//!   document's size, not its edit count.
 //!
 //! Transport security (`wss://`) is provided by terminating TLS in front of this
 //! server (reverse proxy / ingress). The connection string is already
@@ -50,7 +49,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
-use tpt_lattice_crdt::Op;
+use tpt_lattice_crdt::{CrdtStore, Op};
 
 /// A presence-cursor message relayed between peers: `{"type":"cursor", cell,
 /// actor}`. These are ephemeral (not persisted, not part of the op CRDT).
@@ -73,18 +72,26 @@ struct WelcomeMessage {
 /// Shared broadcast hub for op JSON payloads within a single room.
 pub type Hub = Arc<broadcast::Sender<String>>;
 
+/// Capacity of each room's broadcast buffer. A connection that falls this many
+/// ops behind is disconnected and resyncs from a fresh snapshot on reconnect.
+const HUB_CAPACITY: usize = 16_384;
+
+/// Actor id the server's own store uses. It never authors ops, so this only
+/// labels the snapshot clock carrier.
+const SERVER_ACTOR: u64 = 0;
+
 /// A single collaborative document: its live broadcast hub plus its retained
-/// (and optionally persisted) op history.
+/// (and optionally persisted) CRDT state.
 #[derive(Clone)]
 pub struct Room {
     /// The room's name (used for persistence file naming).
     pub name: String,
     /// Live broadcast hub for this document.
     pub hub: Hub,
-    /// In-memory op history, replayed to new connections. Only used when no
-    /// persistence dir is configured; otherwise replays read the complete log
-    /// from disk and this stays empty.
-    pub history: Arc<Mutex<Vec<String>>>,
+    /// The room's materialized CRDT state. New connections receive a snapshot
+    /// of it (see [`CrdtStore::snapshot_ops`]), so replay cost is bounded by
+    /// document state, not by how many edits were ever made.
+    pub store: Arc<Mutex<CrdtStore>>,
     /// Monotonic counter for assigning each connection a presence id.
     pub next_id: Arc<AtomicU32>,
 }
@@ -105,7 +112,7 @@ pub struct ServerConfig {
     pub persistence_dir: Option<std::path::PathBuf>,
 }
 
-/// Shared server state: every document's hub/history, plus the config.
+/// Shared server state: every document's hub and state, plus the config.
 pub struct ServerState {
     pub rooms: Arc<Mutex<HashMap<String, Room>>>,
     pub config: ServerConfig,
@@ -195,8 +202,9 @@ fn sanitize_room(name: &str) -> String {
 }
 
 /// Lock a mutex, recovering from poisoning. A panic in one connection task must
-/// not make every later room lookup or history access panic too; the guarded
-/// data is append-only op lists, so it stays usable after a poisoned lock.
+/// not make every later room lookup or state access panic too. A panic partway
+/// through applying an op can leave that room's state partly updated; the server
+/// keeps serving rather than failing every connection.
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -244,21 +252,42 @@ fn room_log_path(config: &ServerConfig, room_name: &str) -> Option<std::path::Pa
         .map(|dir| dir.join(format!("{}.log", sanitize_room(room_name))))
 }
 
-/// Get a room, creating it on first use. Persisted ops are not loaded here:
-/// each connection reads the complete log from disk when it replays.
+/// Get a room, creating it on first use. A new room's store is rebuilt by
+/// folding in its persisted log, so state survives restarts. The rooms lock is
+/// held across that read, so two connections can't create the same room twice.
 fn load_or_create_room(state: &AppState, name: &str) -> Room {
-    if let Some(existing) = lock(&state.rooms).get(name).cloned() {
+    let mut rooms = lock(&state.rooms);
+    if let Some(existing) = rooms.get(name).cloned() {
         return existing;
     }
-    let (tx, _rx) = broadcast::channel::<String>(1024);
+    let (tx, _rx) = broadcast::channel::<String>(HUB_CAPACITY);
+    let mut store = CrdtStore::new(SERVER_ACTOR);
+    if let Some(path) = room_log_path(&state.config, name) {
+        for line in read_log(&path) {
+            // Invalid lines were never stored, but skip them defensively.
+            if let Ok(op) = serde_json::from_str::<Op>(&line) {
+                store.apply(op);
+            }
+        }
+    }
     let room = Room {
         name: name.to_string(),
         hub: Arc::new(tx),
-        history: Arc::new(Mutex::new(Vec::new())),
+        store: Arc::new(Mutex::new(store)),
         next_id: Arc::new(AtomicU32::new(1)),
     };
-    lock(&state.rooms).insert(name.to_string(), room.clone());
+    rooms.insert(name.to_string(), room.clone());
     room
+}
+
+/// The messages a new connection receives to reach the room's current state:
+/// the snapshot ops, serialized one per message.
+fn snapshot_messages(room: &Room) -> Vec<String> {
+    lock(&room.store)
+        .snapshot_ops()
+        .iter()
+        .filter_map(|op| serde_json::to_string(op).ok())
+        .collect()
 }
 
 async fn ws_handler(
@@ -296,26 +325,32 @@ async fn handle_socket(socket: WebSocket, room: Room, state: AppState) {
         }
     }
 
-    // Catch-up: replay the room's complete history so a late joiner /
+    // Catch-up: send the room's current state as a snapshot, so a late joiner or
     // reconnecting peer converges. The hub was subscribed above, so any op
-    // appended after this read is delivered through `rx` instead.
-    {
-        let replay = match room_log_path(&state.config, &room.name) {
-            Some(path) => read_log(&path),
-            None => lock(&room.history).clone(),
-        };
-        for op in replay {
-            if sender.send(Message::Text(op.into())).await.is_err() {
-                return;
-            }
+    // applied after this snapshot is delivered through `rx`. An op applied in
+    // both is harmless: applying an op twice is idempotent.
+    for op in snapshot_messages(&room) {
+        if sender.send(Message::Text(op.into())).await.is_err() {
+            return;
         }
     }
 
     // Forward every broadcast op to this client.
     let mut send_task = tokio::spawn(async move {
-        while let Ok(msg) = rx.recv().await {
-            if sender.send(Message::Text(msg.into())).await.is_err() {
-                break;
+        loop {
+            match rx.recv().await {
+                Ok(msg) => {
+                    if sender.send(Message::Text(msg.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(missed)) => {
+                    // Ops were dropped for this client. Disconnect so the client
+                    // reconnects and resyncs from a fresh snapshot.
+                    eprintln!("sync: client fell {missed} ops behind; disconnecting to resync");
+                    break;
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -327,7 +362,7 @@ async fn handle_socket(socket: WebSocket, room: Room, state: AppState) {
     let cfg = state.config.clone();
     let room_log = room_log_path(&state.config, &room.name);
     let hub2 = room.hub.clone();
-    let history2 = room.history.clone();
+    let store2 = room.store.clone();
     let mut recv_task = tokio::spawn(async move {
         let mut rate_count: u32 = 0;
         let mut rate_window = Instant::now();
@@ -365,15 +400,15 @@ async fn handle_socket(socket: WebSocket, room: Room, state: AppState) {
 
             // Validate it deserializes as a real Op; drop garbage payloads so
             // they are never stored or rebroadcast.
-            if serde_json::from_str::<Op>(&text).is_err() {
+            let Ok(op) = serde_json::from_str::<Op>(&text) else {
                 continue;
-            }
+            };
 
-            // Retain the op for replay: on disk when persisted, otherwise in
-            // memory. Never truncated, so no late joiner can miss an op.
-            match &room_log {
-                Some(path) => append_history(path, &text),
-                None => lock(&history2).push(text.clone()),
+            // Fold the op into the room's state, then persist it (when a data
+            // dir is set) so a restart can rebuild that state.
+            lock(&store2).apply(op);
+            if let Some(path) = &room_log {
+                append_history(path, &text);
             }
 
             let _ = hub2.send(text);
@@ -475,12 +510,46 @@ mod tests {
         for _ in 0..3 {
             append_history(&path, &payload);
         }
-        // Replay reads every op on disk; nothing is dropped or truncated.
+        // Every op stays on disk; nothing is dropped or truncated.
         assert_eq!(read_log(&path).len(), 3);
-        // A room reopened after restart keeps no in-memory copy: replay goes to disk.
+        // The room's state was rebuilt from the log: the three identical
+        // writes collapse to one cell.
         let room = load_or_create_room(&state, "doc");
-        assert!(lock(&room.history).is_empty());
+        assert_eq!(lock(&room.store).iter_cells().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn late_joiner_snapshot_reproduces_room_state() {
+        let room = Room {
+            name: "doc".into(),
+            hub: Arc::new(broadcast::channel::<String>(16).0),
+            store: Arc::new(Mutex::new(CrdtStore::new(SERVER_ACTOR))),
+            next_id: Arc::new(AtomicU32::new(1)),
+        };
+        // Edits from two authors, including an overwrite and a delete.
+        let mut alice = CrdtStore::new(1);
+        let mut bob = CrdtStore::new(2);
+        let ops = vec![
+            alice.set_cell(CellId::from_rc(0, 0), CellValue::Number(1.0)),
+            bob.set_cell(CellId::from_rc(0, 0), CellValue::Number(2.0)),
+            alice.set_cell(CellId::from_rc(1, 0), CellValue::Text("keep".into())),
+            alice.delete_cell(CellId::from_rc(1, 0)),
+        ];
+        {
+            let mut store = lock(&room.store);
+            for op in &ops {
+                store.apply(op.clone());
+            }
+        }
+        // A late joiner applies only what the server sends it.
+        let mut joiner = CrdtStore::new(3);
+        for msg in snapshot_messages(&room) {
+            joiner.apply(serde_json::from_str::<Op>(&msg).unwrap());
+        }
+        assert_eq!(joiner.get_cell(CellId::from_rc(0, 0)), CellValue::Number(2.0));
+        assert_eq!(joiner.get_cell(CellId::from_rc(1, 0)), CellValue::Empty);
+        assert_eq!(joiner.iter_cells().len(), 1);
     }
 
     #[test]

@@ -170,6 +170,13 @@ fn virtual_ulid(kind: u64, index: u64) -> Ulid {
     Ulid::from_parts(kind, index as u128)
 }
 
+/// Reserved id for the no-op clock carrier in [`CrdtStore::snapshot_ops`].
+/// Timestamp 0 never matches a virtual kind, and real ids are generated from
+/// the current time, so it never names a real row.
+fn clock_carrier_id() -> Ulid {
+    Ulid::from_parts(0, 0)
+}
+
 fn virtual_index(u: &Ulid, kind: u64) -> Option<u64> {
     if u.timestamp_ms() == kind {
         Some(u.random() as u64)
@@ -205,6 +212,18 @@ pub struct CrdtStore {
     col_inserts: BTreeMap<Ulid, (Option<Ulid>, (u64, ActorId))>,
     /// Deleted column ids.
     col_deletes: BTreeSet<Ulid>,
+    /// Winning `SetCell`/`DeleteCell` op per cell key, with its original clock.
+    /// Source of truth for [`CrdtStore::snapshot_ops`]; kept in step with
+    /// `cells`/`cell_clock`.
+    cell_ops: HashMap<(Ulid, Ulid), Op>,
+    /// Original `InsertRow` ops by id (never superseded).
+    row_ops: BTreeMap<Ulid, Op>,
+    /// Original `InsertColumn` ops by id.
+    col_ops: BTreeMap<Ulid, Op>,
+    /// Original `DeleteRow` ops by id.
+    row_delete_ops: BTreeMap<Ulid, Op>,
+    /// Original `DeleteColumn` ops by id.
+    col_delete_ops: BTreeMap<Ulid, Op>,
     /// Materialized row ordering (immutable ids). Virtual rows follow this list.
     rows: Vec<Ulid>,
     /// Materialized column ordering (immutable ids). Virtual cols follow it.
@@ -377,12 +396,14 @@ impl CrdtStore {
             | Op::DeleteColumn { clock, .. } => clock,
         });
         let prec = precedence(&op);
+        let source = op.clone();
         match op {
             Op::SetCell { cell, value, .. } => {
                 let key = self.ulid_key(cell);
                 if self.cell_clock.get(&key).map_or(true, |c| prec >= *c) {
                     self.cells.insert(key, value);
                     self.cell_clock.insert(key, prec);
+                    self.cell_ops.insert(key, source);
                 }
             }
             Op::DeleteCell { cell, .. } => {
@@ -390,6 +411,7 @@ impl CrdtStore {
                 if self.cell_clock.get(&key).map_or(true, |c| prec >= *c) {
                     self.cells.remove(&key);
                     self.cell_clock.insert(key, prec);
+                    self.cell_ops.insert(key, source);
                 }
             }
             Op::InsertRow {
@@ -402,6 +424,7 @@ impl CrdtStore {
                 // concurrent structural edits resolve identically on every peer.
                 let prec = (clock.total(), actor);
                 self.row_inserts.insert(id, (after, prec));
+                self.row_ops.insert(id, source);
                 self.rebuild_layout();
             }
             Op::InsertColumn {
@@ -412,15 +435,18 @@ impl CrdtStore {
             } => {
                 let prec = (clock.total(), actor);
                 self.col_inserts.insert(id, (after, prec));
+                self.col_ops.insert(id, source);
                 self.rebuild_layout();
             }
             Op::DeleteRow { id, .. } => {
                 self.row_deletes.insert(id);
+                self.row_delete_ops.insert(id, source);
                 self.rebuild_layout();
                 self.prune_deleted();
             }
             Op::DeleteColumn { id, .. } => {
                 self.col_deletes.insert(id);
+                self.col_delete_ops.insert(id, source);
                 self.rebuild_layout();
                 self.prune_deleted();
             }
@@ -438,6 +464,55 @@ impl CrdtStore {
             .retain(|(cu, ru), _| !self.col_deletes.contains(cu) && !self.row_deletes.contains(ru));
         self.cell_clock
             .retain(|(cu, ru), _| !self.col_deletes.contains(cu) && !self.row_deletes.contains(ru));
+        self.cell_ops
+            .retain(|(cu, ru), _| !self.col_deletes.contains(cu) && !self.row_deletes.contains(ru));
+    }
+
+    /// Ops that rebuild this store's exact state when applied to an empty store.
+    ///
+    /// Snapshotting keeps only what affects future decisions: every structural
+    /// insert/delete (layout is a pure function of these sets), each cell's
+    /// winning `SetCell`/`DeleteCell` (superseded writes can never win again, and
+    /// tombstones still reject older writes), and a clock carrier. Winning ops
+    /// keep their original clocks and actors, so LWW precedence is unchanged.
+    /// Cell coordinates are rewritten against the final layout, which is the
+    /// layout a fresh replica reaches after the structural ops.
+    ///
+    /// The carrier is a no-op `DeleteRow` on a reserved id, with this store's
+    /// full clock. Without it, a replica built from the snapshot could have a
+    /// lower clock than the original, and its own later edits could lose LWW to
+    /// winners whose clocks were dropped.
+    pub fn snapshot_ops(&self) -> Vec<Op> {
+        let mut ops: Vec<Op> = Vec::new();
+        ops.extend(self.row_ops.values().cloned());
+        ops.extend(self.col_ops.values().cloned());
+        ops.extend(self.row_delete_ops.values().cloned());
+        ops.extend(self.col_delete_ops.values().cloned());
+        ops.push(Op::DeleteRow {
+            id: clock_carrier_id(),
+            clock: self.clock.clone(),
+            actor: self.actor,
+        });
+        for (&(cu, ru), op) in &self.cell_ops {
+            let cell = CellId::from_rc(self.col_index(cu), self.row_index(ru));
+            match op {
+                Op::SetCell {
+                    value, clock, actor, ..
+                } => ops.push(Op::SetCell {
+                    cell,
+                    value: value.clone(),
+                    clock: clock.clone(),
+                    actor: *actor,
+                }),
+                Op::DeleteCell { clock, actor, .. } => ops.push(Op::DeleteCell {
+                    cell,
+                    clock: clock.clone(),
+                    actor: *actor,
+                }),
+                _ => {}
+            }
+        }
+        ops
     }
 
     /// Merge another peer's op log into this store. Because application is
@@ -535,6 +610,117 @@ impl CrdtStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Observable state: cells by coordinate, row/column identity order, clock.
+    type Observed = (Vec<(CellId, CellValue)>, Vec<Ulid>, Vec<Ulid>, VectorClock);
+
+    fn observed(store: &CrdtStore) -> Observed {
+        let mut cells = store.iter_cells();
+        cells.sort_by_key(|(c, _)| c.to_rc());
+        let rows = (0..store.row_count() as u64)
+            .map(|i| store.row_ulid_at(i))
+            .collect();
+        let cols = (0..store.column_count() as u64)
+            .map(|i| store.col_ulid_at(i))
+            .collect();
+        (cells, rows, cols, store.clock().clone())
+    }
+
+    #[test]
+    fn snapshot_rebuilds_identical_state_after_random_concurrent_history() {
+        // Three replicas make random edits, including structural ones. Every op
+        // is delivered to all replicas before the next edit, so they see one
+        // shared order. Concurrent structural edits that race a cell write
+        // currently diverge; see `concurrent_insert_row_and_cell_write_diverge`.
+        let mut seed: u64 = 0x5eed;
+        let mut rnd = move |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut replicas: Vec<CrdtStore> = (1..=3).map(CrdtStore::new).collect();
+        for _ in 0..600 {
+            let author = rnd(3) as usize;
+            let op = match rnd(9) {
+                0..=3 => {
+                    let cell = CellId::from_rc(rnd(4), rnd(6));
+                    replicas[author].set_cell(cell, CellValue::Number(rnd(100) as f64))
+                }
+                4 => replicas[author].delete_cell(CellId::from_rc(rnd(4), rnd(6))),
+                5 => replicas[author].insert_row_at(Some(rnd(8))),
+                6 => replicas[author].delete_row_at(rnd(8)),
+                7 => replicas[author].insert_column_at(Some(rnd(5))),
+                _ => replicas[author].delete_column_at(rnd(5)),
+            };
+            for (other, replica) in replicas.iter_mut().enumerate() {
+                if other != author {
+                    replica.apply(op.clone());
+                }
+            }
+        }
+        // Replicas converge (the baseline the snapshot must match).
+        assert_eq!(observed(&replicas[0]), observed(&replicas[1]));
+        assert_eq!(observed(&replicas[0]), observed(&replicas[2]));
+
+        // A fresh replica built from the snapshot is indistinguishable from them.
+        let mut fresh = CrdtStore::new(99);
+        fresh.merge_ops(replicas[0].snapshot_ops());
+        // And it stays in step on later edits. Each op is applied once per
+        // replica, in the same order on every replica that sees it: re-applying
+        // an op after the layout changed would address different cells.
+        let a = replicas[1].set_cell(CellId::from_rc(0, 0), CellValue::Number(7.0));
+        replicas[0].apply(a.clone());
+        fresh.apply(a);
+        let b = replicas[2].insert_row_at(None);
+        replicas[0].apply(b.clone());
+        fresh.apply(b);
+        let c = replicas[0].set_cell(CellId::from_rc(1, 1), CellValue::Text("x".into()));
+        fresh.apply(c);
+        assert_eq!(observed(&fresh), observed(&replicas[0]));
+    }
+
+    /// Known bug: cell ops address integer coordinates, which are resolved
+    /// against each replica's layout when the op is applied. A row inserted
+    /// concurrently moves the coordinate onto a different row on the other side.
+    /// Fix by addressing cell ops with the stable row/column ids, which is a
+    /// wire-protocol change. Run with `--ignored` to see the failure.
+    #[test]
+    #[ignore = "known bug: concurrent row insert + cell write diverge"]
+    fn concurrent_insert_row_and_cell_write_diverge() {
+        let mut a = CrdtStore::new(1);
+        let mut b = CrdtStore::new(2);
+        let ins = a.insert_row_at(None);
+        let set = b.set_cell(CellId::from_rc(0, 0), CellValue::Number(5.0));
+        a.apply(set);
+        b.apply(ins);
+        assert_eq!(observed(&a), observed(&b));
+    }
+
+    #[test]
+    fn snapshot_keeps_tombstones_so_stale_writes_still_lose() {
+        let mut a = CrdtStore::new(1);
+        let stale = a.set_cell(CellId::from_rc(0, 0), CellValue::Number(1.0));
+        a.delete_cell(CellId::from_rc(0, 0));
+        let mut fresh = CrdtStore::new(2);
+        fresh.merge_ops(a.snapshot_ops());
+        assert_eq!(fresh.get_cell(CellId::from_rc(0, 0)), CellValue::Empty);
+        // The superseded write arriving late must not resurrect the cell.
+        fresh.apply(stale);
+        assert_eq!(fresh.get_cell(CellId::from_rc(0, 0)), CellValue::Empty);
+    }
+
+    #[test]
+    fn snapshot_preserves_clock_for_new_local_edits() {
+        let mut a = CrdtStore::new(1);
+        a.set_cell(CellId::from_rc(0, 0), CellValue::Number(1.0));
+        let mut b = CrdtStore::new(2);
+        b.set_cell(CellId::from_rc(0, 0), CellValue::Number(2.0));
+        a.merge_ops(b.snapshot_ops());
+        let mut fresh = CrdtStore::new(3);
+        fresh.merge_ops(a.snapshot_ops());
+        assert_eq!(fresh.clock(), a.clock());
+    }
 
     #[test]
     fn vector_clock_ordering() {

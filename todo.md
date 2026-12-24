@@ -198,10 +198,9 @@ with the engine worker and `tpt_lattice_wasm_bg.wasm` asset. Run `npm run dev` t
 - [x] Add durable persistence for server history (currently pure in-memory; a restart or
       crash loses every document irrecoverably, contradicting the persistence design in
       `spec.txt`)
-- [~] Add snapshot/compaction for op history so reconnect cost doesn't grow unboundedly
-      with a document's lifetime edit count — *reopened 2026-12-25:* the old implementation
-      truncated replay history and silently lost ops for late joiners. Truncation was removed
-      (see Phase 14); a real snapshot is still open.
+- [x] Add snapshot/compaction for op history so reconnect cost doesn't grow unboundedly
+      with a document's lifetime edit count — *reopened and resolved 2026-12-25:* the server
+      now sends a `CrdtStore::snapshot_ops()` snapshot instead of replaying history (Phase 14).
 - [x] Attach `.catch()` handling in `SyncClient.onMessage`'s `applyOps` call so a malformed
       remote op doesn't produce an unhandled promise rejection on every connected client
 
@@ -397,17 +396,32 @@ with the engine worker and `tpt_lattice_wasm_bg.wasm` asset. Run `npm run dev` t
 
 > Found in a follow-up review of the Phase 7 server work and the bundled client.
 
-- [~] Fix late-joiner divergence after compaction. *Partly done:* the server no longer truncates
-      replay history. With `TPT_LATTICE_DATA_DIR` set, each connection replays the complete on-disk
-      log (only newline-terminated lines, so a torn append is skipped). Without it, the in-memory
-      history is kept uncapped. Remaining: memory-only rooms and very long logs still grow without
-      bound. A real engine-state snapshot is still needed for bounded replay. It must preserve each
-      winning op's original `VectorClock`, because a snapshot that drops clocks can make a new
-      client's edits lose LWW to older winners.
+- [x] Late-joiner divergence: the server no longer truncates history. Each room keeps its CRDT
+      state, and new connections receive `CrdtStore::snapshot_ops()`, which keeps each winning op's
+      original clock plus a clock carrier, so LWW precedence is unchanged. Persisted rooms rebuild
+      state from their log on startup. Covered by `snapshot_rebuilds_identical_state_after_random_concurrent_history`,
+      `snapshot_keeps_tombstones_so_stale_writes_still_lose`, `snapshot_preserves_clock_for_new_local_edits`
+      and `late_joiner_snapshot_reproduces_room_state`.
 - [x] Make the sync client configurable: `frontend/src/sync/syncConfig.ts` builds the URL from
       `VITE_SYNC_URL` (`ws://` or `wss://`, default local) and appends `VITE_SYNC_TOKEN` as
       `?token=`. Covered by `syncConfig.test.ts`; documented in `frontend/README.md`.
 - [x] Remove server-side mutex panics: the server's locks go through `lock()`, which recovers from
       poisoning. Covered by `lock_recovers_from_poisoning`.
-- [x] Cap history on startup: the startup load was removed. The log is no longer read into memory
-      when a room is created, so there is no in-memory cap to exceed.
+- [x] Cap history on startup: the startup load no longer keeps an op list. A room's state is rebuilt
+      from its log, and its size is bounded by document state rather than edit count.
+- [x] Broadcast lag: a connection that falls more than `HUB_CAPACITY` (16,384) ops behind is
+      disconnected with a log line, and resyncs from a fresh snapshot on reconnect. The buffer was
+      1,024 before, which was small enough to hit during a large replay.
+- [ ] **Critical:** concurrent row insert and cell write diverge. `SetCell`/`DeleteCell` address
+      integer coordinates, which are resolved against each replica's layout at apply time. A row
+      inserted concurrently moves the target onto a different row on the other replica. Reproduced by
+      the ignored test `concurrent_insert_row_and_cell_write_diverge`. Fix: address cell ops by the
+      stable row/column ULIDs. This changes the wire protocol, so the frontend `Op` types and
+      existing logs need a migration.
+- [ ] On-disk log is never compacted. The file grows with every edit, and the startup fold applies
+      each structural op with a full layout rebuild. Rewrite the log as a snapshot once it passes a
+      size threshold.
+- [ ] Snapshot replay is not resumable. A very large room with heavy concurrent writes can exceed
+      `HUB_CAPACITY` while the snapshot is still being sent, so the client disconnects and retries,
+      and may never finish. Send the snapshot in batches, or use a handshake that carries a
+      sequence number.
