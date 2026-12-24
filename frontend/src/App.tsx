@@ -18,6 +18,7 @@ import { TemplateGallery } from "./components/TemplateGallery";
 import { FormulaFromText } from "./components/FormulaFromText";
 import { ContextMenu } from "./components/ContextMenu";
 import { SyncClient } from "./sync/SyncClient";
+import { buildSyncUrl } from "./sync/syncConfig";
 import type { GridStore } from "./store";
 import type { CellStyle, CellValue, Op } from "./types";
 import { valueText } from "./types";
@@ -139,7 +140,12 @@ export function App() {
 
   // Sync client (created once the engine worker is ready). Non-reactive on purpose.
   let sync: SyncClient | null = null;
-  const SYNC_URL = "ws://127.0.0.1:8080/ws";
+  // Set VITE_SYNC_URL (ws:// or wss://) and, if the server uses TPT_LATTICE_TOKEN,
+  // VITE_SYNC_TOKEN at build time. Defaults to the local dev server.
+  const SYNC_URL = buildSyncUrl(
+    import.meta.env.VITE_SYNC_URL,
+    import.meta.env.VITE_SYNC_TOKEN,
+  );
 
   const key = (col: number, row: number) => `${col},${row}`;
 

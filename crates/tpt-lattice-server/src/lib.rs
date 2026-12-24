@@ -22,10 +22,11 @@
 //!   replayed forever.
 //! - **Message size + rate limits** — a per-message cap and a per-connection
 //!   rate limit protect against resource exhaustion.
-//! - **Durable persistence + compaction** — when [`ServerConfig::persistence_dir`]
-//!   is set, each room's full op log is appended to disk (survives restarts);
-//!   the in-memory replay buffer is capped at [`ServerConfig::max_history`] so a
-//!   reconnect's catch-up cost stays bounded.
+//! - **Durable persistence** — when [`ServerConfig::persistence_dir`] is set,
+//!   each room's full op log is appended to disk (survives restarts) and every
+//!   new connection replays that complete log. Nothing is truncated, so a late
+//!   joiner never silently misses earlier ops. Without a persistence dir the
+//!   replay buffer is kept in memory and is not truncated either.
 //!
 //! Transport security (`wss://`) is provided by terminating TLS in front of this
 //! server (reverse proxy / ingress). The connection string is already
@@ -80,8 +81,9 @@ pub struct Room {
     pub name: String,
     /// Live broadcast hub for this document.
     pub hub: Hub,
-    /// Retained op history, replayed to new connections (bounded; the full log
-    /// lives on disk when a persistence dir is configured).
+    /// In-memory op history, replayed to new connections. Only used when no
+    /// persistence dir is configured; otherwise replays read the complete log
+    /// from disk and this stays empty.
     pub history: Arc<Mutex<Vec<String>>>,
     /// Monotonic counter for assigning each connection a presence id.
     pub next_id: Arc<AtomicU32>,
@@ -96,8 +98,6 @@ pub struct ServerConfig {
     pub allowed_origins: Option<Vec<String>>,
     /// Maximum accepted WebSocket message size in bytes.
     pub max_message_size: usize,
-    /// Maximum in-memory retained ops per room (compaction threshold).
-    pub max_history: usize,
     /// Per-connection rate limit: max messages accepted per rolling second.
     /// `0` disables rate limiting.
     pub rate_limit_per_sec: u32,
@@ -137,7 +137,6 @@ fn default_config() -> ServerConfig {
         auth_token: std::env::var("TPT_LATTICE_TOKEN").ok(),
         allowed_origins: None,
         max_message_size: 1 << 20, // 1 MiB
-        max_history: 100_000,
         rate_limit_per_sec: 1024,
         persistence_dir: std::env::var("TPT_LATTICE_DATA_DIR")
             .ok()
@@ -195,16 +194,30 @@ fn sanitize_room(name: &str) -> String {
     out
 }
 
-/// Load a room's persisted op log (one JSON op per line) if present.
-fn load_history(path: &Path) -> Vec<String> {
-    match std::fs::read_to_string(path) {
-        Ok(s) => s
-            .lines()
-            .map(|l| l.to_string())
-            .filter(|l| !l.trim().is_empty())
-            .collect(),
-        Err(_) => Vec::new(),
-    }
+/// Lock a mutex, recovering from poisoning. A panic in one connection task must
+/// not make every later room lookup or history access panic too; the guarded
+/// data is append-only op lists, so it stays usable after a poisoned lock.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Read a room's complete persisted op log (one JSON op per line).
+///
+/// Only newline-terminated lines are returned: a concurrent append may be
+/// mid-write, and a torn final line must not be replayed. Replay is a full read
+/// on every connection, so no ops are dropped.
+fn read_log(path: &Path) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let Some(end) = bytes.iter().rposition(|&b| b == b'\n') else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&bytes[..end])
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.to_string())
+        .collect()
 }
 
 /// Append a single op to the room's on-disk log.
@@ -223,29 +236,28 @@ fn append_history(path: &Path, op: &str) {
     }
 }
 
-/// Get a room, creating (and loading any persisted history for) it on first use.
+/// Path of a room's on-disk op log, when persistence is configured.
+fn room_log_path(config: &ServerConfig, room_name: &str) -> Option<std::path::PathBuf> {
+    config
+        .persistence_dir
+        .as_ref()
+        .map(|dir| dir.join(format!("{}.log", sanitize_room(room_name))))
+}
+
+/// Get a room, creating it on first use. Persisted ops are not loaded here:
+/// each connection reads the complete log from disk when it replays.
 fn load_or_create_room(state: &AppState, name: &str) -> Room {
-    if let Some(existing) = state.rooms.lock().unwrap().get(name).cloned() {
+    if let Some(existing) = lock(&state.rooms).get(name).cloned() {
         return existing;
     }
     let (tx, _rx) = broadcast::channel::<String>(1024);
-    let history = state
-        .config
-        .persistence_dir
-        .as_ref()
-        .map(|dir| load_history(&dir.join(format!("{}.log", sanitize_room(name)))))
-        .unwrap_or_default();
     let room = Room {
         name: name.to_string(),
         hub: Arc::new(tx),
-        history: Arc::new(Mutex::new(history)),
+        history: Arc::new(Mutex::new(Vec::new())),
         next_id: Arc::new(AtomicU32::new(1)),
     };
-    state
-        .rooms
-        .lock()
-        .unwrap()
-        .insert(name.to_string(), room.clone());
+    lock(&state.rooms).insert(name.to_string(), room.clone());
     room
 }
 
@@ -284,11 +296,15 @@ async fn handle_socket(socket: WebSocket, room: Room, state: AppState) {
         }
     }
 
-    // Catch-up: replay this room's retained history so a late joiner /
-    // reconnecting peer converges.
+    // Catch-up: replay the room's complete history so a late joiner /
+    // reconnecting peer converges. The hub was subscribed above, so any op
+    // appended after this read is delivered through `rx` instead.
     {
-        let history = room.history.lock().unwrap().clone();
-        for op in history {
+        let replay = match room_log_path(&state.config, &room.name) {
+            Some(path) => read_log(&path),
+            None => lock(&room.history).clone(),
+        };
+        for op in replay {
             if sender.send(Message::Text(op.into())).await.is_err() {
                 return;
             }
@@ -309,7 +325,7 @@ async fn handle_socket(socket: WebSocket, room: Room, state: AppState) {
     // error-checked (the `.catch()` in spirit) so a bad/disconnected client
     // cannot crash the server.
     let cfg = state.config.clone();
-    let room_name = room.name.clone();
+    let room_log = room_log_path(&state.config, &room.name);
     let hub2 = room.hub.clone();
     let history2 = room.history.clone();
     let mut recv_task = tokio::spawn(async move {
@@ -353,20 +369,11 @@ async fn handle_socket(socket: WebSocket, room: Room, state: AppState) {
                 continue;
             }
 
-            // Durable persistence (full log on disk).
-            if let Some(dir) = &cfg.persistence_dir {
-                let path = dir.join(format!("{}.log", sanitize_room(&room_name)));
-                append_history(&path, &text);
-            }
-
-            // Compaction: keep the in-memory replay buffer bounded.
-            {
-                let mut h = history2.lock().unwrap();
-                h.push(text.clone());
-                if h.len() > cfg.max_history {
-                    let excess = h.len() - cfg.max_history;
-                    h.drain(0..excess);
-                }
+            // Retain the op for replay: on disk when persisted, otherwise in
+            // memory. Never truncated, so no late joiner can miss an op.
+            match &room_log {
+                Some(path) => append_history(path, &text),
+                None => lock(&history2).push(text.clone()),
             }
 
             let _ = hub2.send(text);
@@ -456,24 +463,49 @@ mod tests {
     }
 
     #[test]
-    fn room_history_retained_and_recovered() {
+    fn persisted_log_is_replayed_in_full() {
         let dir = std::env::temp_dir().join(format!("tpt-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let state = test_state(ServerConfig {
             persistence_dir: Some(dir.clone()),
             ..Default::default()
         });
-        let op = test_op();
-        let payload = serde_json::to_string(&op).unwrap();
-        {
-            let room = load_or_create_room(&state, "doc");
-            room.history.lock().unwrap().push(payload.clone());
-            append_history(&dir.join(format!("{}.log", sanitize_room("doc"))), &payload);
+        let payload = serde_json::to_string(&test_op()).unwrap();
+        let path = room_log_path(&state.config, "doc").unwrap();
+        for _ in 0..3 {
+            append_history(&path, &payload);
         }
-        // Re-open: history should be loaded from disk.
+        // Replay reads every op on disk; nothing is dropped or truncated.
+        assert_eq!(read_log(&path).len(), 3);
+        // A room reopened after restart keeps no in-memory copy: replay goes to disk.
         let room = load_or_create_room(&state, "doc");
-        assert_eq!(room.history.lock().unwrap().len(), 1);
+        assert!(lock(&room.history).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_log_skips_torn_trailing_line() {
+        let dir = std::env::temp_dir().join(format!("tpt-torn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.log");
+        // Second line is mid-write (no trailing newline) and must not be replayed.
+        std::fs::write(&path, "{\"a\":1}\n{\"b\":2").unwrap();
+        assert_eq!(read_log(&path), vec!["{\"a\":1}".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_recovers_from_poisoning() {
+        let m = Arc::new(Mutex::new(vec![1]));
+        let m2 = m.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = m2.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(*lock(&m), vec![1]);
     }
 
     #[test]

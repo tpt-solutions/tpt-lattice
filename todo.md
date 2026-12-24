@@ -198,8 +198,10 @@ with the engine worker and `tpt_lattice_wasm_bg.wasm` asset. Run `npm run dev` t
 - [x] Add durable persistence for server history (currently pure in-memory; a restart or
       crash loses every document irrecoverably, contradicting the persistence design in
       `spec.txt`)
-- [x] Add snapshot/compaction for op history so reconnect cost doesn't grow unboundedly
-      with a document's lifetime edit count
+- [~] Add snapshot/compaction for op history so reconnect cost doesn't grow unboundedly
+      with a document's lifetime edit count — *reopened 2026-12-25:* the old implementation
+      truncated replay history and silently lost ops for late joiners. Truncation was removed
+      (see Phase 14); a real snapshot is still open.
 - [x] Attach `.catch()` handling in `SyncClient.onMessage`'s `applyOps` call so a malformed
       remote op doesn't produce an unhandled promise rejection on every connected client
 
@@ -390,3 +392,22 @@ with the engine worker and `tpt_lattice_wasm_bg.wasm` asset. Run `npm run dev` t
       in-app gallery of bundled templates (Toolbar → Templates, sourced from `examples/templates`)
       is implemented. Community upload/sharing is deferred: it needs a hosted backend, accounts
       and moderation.
+
+## Phase 14 — Review follow-ups (2026-12-25)
+
+> Found in a follow-up review of the Phase 7 server work and the bundled client.
+
+- [~] Fix late-joiner divergence after compaction. *Partly done:* the server no longer truncates
+      replay history. With `TPT_LATTICE_DATA_DIR` set, each connection replays the complete on-disk
+      log (only newline-terminated lines, so a torn append is skipped). Without it, the in-memory
+      history is kept uncapped. Remaining: memory-only rooms and very long logs still grow without
+      bound. A real engine-state snapshot is still needed for bounded replay. It must preserve each
+      winning op's original `VectorClock`, because a snapshot that drops clocks can make a new
+      client's edits lose LWW to older winners.
+- [x] Make the sync client configurable: `frontend/src/sync/syncConfig.ts` builds the URL from
+      `VITE_SYNC_URL` (`ws://` or `wss://`, default local) and appends `VITE_SYNC_TOKEN` as
+      `?token=`. Covered by `syncConfig.test.ts`; documented in `frontend/README.md`.
+- [x] Remove server-side mutex panics: the server's locks go through `lock()`, which recovers from
+      poisoning. Covered by `lock_recovers_from_poisoning`.
+- [x] Cap history on startup: the startup load was removed. The log is no longer read into memory
+      when a room is created, so there is no in-memory cap to exceed.

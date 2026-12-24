@@ -61,6 +61,19 @@ Open the printed URL. The grid supports:
   [`../../examples/README.md`](../../examples/README.md)); **Help** opens the LES
   formula reference.
 
+### Connecting to a sync server
+
+The collaborative sync client connects to `ws://127.0.0.1:8080/ws` by default. Override
+it at build or dev time with Vite env vars (e.g. in `frontend/.env.local`):
+
+```sh
+VITE_SYNC_URL=wss://sync.example.com/ws   # ws:// or wss://; TLS is terminated upstream
+VITE_SYNC_TOKEN=...                        # must match the server's TPT_LATTICE_TOKEN, if set
+```
+
+`VITE_SYNC_TOKEN` is compiled into the public bundle, so it is only a shared-secret gate,
+not per-user authentication.
+
 ### Keyboard shortcuts
 
 The grid is fully keyboard-operable:
