@@ -304,7 +304,10 @@ mod tests {
         // The container must contain the expected OOXML parts and the values must
         // appear in the worksheet (verified by reading the zip back).
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
-        let names: Vec<String> = zip.file_names().map(str::to_string).collect();
+        let names: Vec<String> = zip
+            .file_names()
+            .map(|n| n.expect("valid zip entry name").into_owned())
+            .collect();
         assert!(names.contains(&"[Content_Types].xml".to_string()));
         assert!(names.contains(&"xl/worksheets/sheet1.xml".to_string()));
 
