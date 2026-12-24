@@ -31,6 +31,12 @@ export interface ToolbarProps {
   onBranch: () => void;
   /** Open the sandboxed UDF plugin loader. */
   onPlugins: () => void;
+  /** Open the check-sheet assertion runner. */
+  onChecks: () => void;
+  /** Open the bundled template gallery. */
+  onTemplates: () => void;
+  /** Open the describe-in-English formula helper. */
+  onFormulaFromText: () => void;
 }
 
 const btn = (active: boolean): Record<string, string> => ({
@@ -117,6 +123,15 @@ export function Toolbar(props: ToolbarProps) {
       </button>
       <button style={btn(false)} onClick={props.onPlugins} title="Load sandboxed user-defined functions">
         Plugins
+      </button>
+      <button style={btn(false)} onClick={props.onChecks} title="Assert expected cell values and run them">
+        Checks
+      </button>
+      <button style={btn(false)} onClick={props.onTemplates} title="Start from a bundled template">
+        Templates
+      </button>
+      <button style={btn(false)} onClick={props.onFormulaFromText} title="Describe a calculation in English to get a formula">
+        Describe
       </button>
       <button style={btn(false)} onClick={props.onFind} title="Find / Replace">
         Find

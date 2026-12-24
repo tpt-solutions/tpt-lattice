@@ -13,6 +13,9 @@ import { HistoryModal } from "./components/HistoryModal";
 import { DiffModal } from "./components/DiffModal";
 import { BranchModal } from "./components/BranchModal";
 import { UdfModal } from "./components/UdfModal";
+import { CheckSheetModal } from "./components/CheckSheetModal";
+import { TemplateGallery } from "./components/TemplateGallery";
+import { FormulaFromText } from "./components/FormulaFromText";
 import { ContextMenu } from "./components/ContextMenu";
 import { SyncClient } from "./sync/SyncClient";
 import type { GridStore } from "./store";
@@ -74,6 +77,9 @@ export function App() {
   const [showDiff, setShowDiff] = createSignal(false);
   const [showBranch, setShowBranch] = createSignal(false);
   const [showPlugins, setShowPlugins] = createSignal(false);
+  const [showChecks, setShowChecks] = createSignal(false);
+  const [showTemplates, setShowTemplates] = createSignal(false);
+  const [showFormulaText, setShowFormulaText] = createSignal(false);
   // Client-only per-sheet state (the engine owns values + formulas content).
   type SheetCache = {
     widths: number[];
@@ -427,14 +433,8 @@ export function App() {
   // Load a grid from a `.json` file in the LES grid format:
   // `{ "cells": { "A1": <value>, ... }, "formulas": { "B1": "=A1*2", ... } }`.
   // Replaces the current sheet contents.
-  const openFile = async (file: File) => {
-    const text = await file.text();
-    let data: { cells?: Record<string, CellValue>; formulas?: Record<string, string> };
-    try {
-      data = JSON.parse(text);
-    } catch {
-      return;
-    }
+  /** Replace the whole sheet with a parsed grid file (`cells` + `formulas`). */
+  const loadGrid = async (data: { cells?: Record<string, CellValue>; formulas?: Record<string, string> }) => {
     await engine.reset();
     setStore("cells", {});
     setFormulas({});
@@ -455,6 +455,17 @@ export function App() {
     setFormulas(formulaMap);
     await evaluateAndRefresh();
     void sync?.publishLocal();
+  };
+
+  const openFile = async (file: File) => {
+    const text = await file.text();
+    let data: { cells?: Record<string, CellValue>; formulas?: Record<string, string> };
+    try {
+      data = JSON.parse(text);
+    } catch {
+      return;
+    }
+    await loadGrid(data);
   };
 
   // --- formatting ----------------------------------------------------------
@@ -731,6 +742,9 @@ export function App() {
         onDiff={() => setShowDiff(true)}
         onBranch={() => setShowBranch(true)}
         onPlugins={() => setShowPlugins(true)}
+        onChecks={() => setShowChecks(true)}
+        onTemplates={() => setShowTemplates(true)}
+        onFormulaFromText={() => setShowFormulaText(true)}
       />
       <FormulaBar a1={activeA1} value={activeRaw} onCommit={(t) => void commitEdit(t)} />
       <Grid
@@ -836,6 +850,25 @@ export function App() {
         />
       )}
       {showPlugins() && <UdfModal engine={engine} onClose={() => setShowPlugins(false)} />}
+      {showChecks() && <CheckSheetModal engine={engine} onClose={() => setShowChecks(false)} />}
+      {showTemplates() && (
+        <TemplateGallery
+          onClose={() => setShowTemplates(false)}
+          onLoad={(t) => {
+            setShowTemplates(false);
+            void loadGrid(t.grid as Parameters<typeof loadGrid>[0]);
+          }}
+        />
+      )}
+      {showFormulaText() && (
+        <FormulaFromText
+          onClose={() => setShowFormulaText(false)}
+          onUse={(formula) => {
+            setShowFormulaText(false);
+            void commitEdit(formula);
+          }}
+        />
+      )}
     </div>
   );
 }
