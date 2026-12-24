@@ -306,8 +306,8 @@ with the engine worker and `tpt_lattice_wasm_bg.wasm` asset. Run `npm run dev` t
  - [x] Preserve a real date type on import instead of flattening `Data::DateTime`/
        `DateTimeIso` to `CellValue::Text` — `map_cell` now maps `Data::DateTime` (Excel serial
        via `as_f64`) and `Data::DateTimeIso` (parsed by `iso_to_date`) to `CellValue::Date`.
- - [ ] Add presence: show other users' cursors/selections — *deferred* (needs server-side
-       cursor/selection broadcast; not in the current `/ws` protocol)
+ - [x] Add presence: show other users' cursors/selections — *superseded*: implemented in Phase 9
+       (server relays `cursor` messages; remote cursors render in the grid). This duplicate entry is closed.
 - [x] Extend style import beyond bold/italic/alignment/number-format to fonts, colors,
       borders, and fills — `CellStyle` now carries `fill_color`/`font_color`/`font_name`/`border`
       (ARGB/`borderId` parsed from `styles.xml`)
@@ -359,8 +359,9 @@ with the engine worker and `tpt_lattice_wasm_bg.wasm` asset. Run `npm run dev` t
 - [x] Add sample/template spreadsheets (e.g. budget, project tracker) loadable from the UI —
       `examples/templates/*.json` + `examples/README.md`; loadable via Toolbar → Open
 - [x] Add a `CONTRIBUTING.md`
-- [ ] Add a hosted live demo / CI-published preview build — *deferred*: requires a hosting
-      target / CI publish job (auth + infra outside this pass)
+- [ ] Add a hosted live demo / CI-published preview build — *partly done*: CI now uploads the
+      built `frontend/dist` as a `frontend-dist` workflow artifact (14-day retention). Public
+      hosting is still deferred: it needs a hosting target and publishing credentials.
 - [x] Add an in-app LES formula cheat-sheet/reference — `components/FormulaHelp.tsx` modal,
       opened from Toolbar → Help
 
@@ -372,13 +373,20 @@ with the engine worker and `tpt_lattice_wasm_bg.wasm` asset. Run `npm run dev` t
        browse and restore checkpoints.
  - [x] Git-style diff/merge view between two sheet versions
  - [x] "What-if" branching: fork a sheet, experiment, merge back
-- [ ] AI-assisted formula authoring: natural-language-to-LES translation, hover
-      explain/lint on formulas
+- [x] AI-assisted formula authoring: natural-language-to-LES translation, hover
+      explain/lint on formulas — hover lint + plain-English explain in the formula bar
+      (`grid/formulaCheck.ts`), and an offline rule-based English→LES translator
+      (`grid/nlFormula.ts`, Toolbar → Describe, user reviews before insert). No LLM call is made;
+      an LLM-backed translator would need a provider and API-key decision and is not planned here.
  - [x] Sandboxed user-defined functions via a wasm plugin model for power users
-- [ ] In-app formula unit tests: let users assert expected values for cells/ranges as a
-      "check sheet" action
+- [x] In-app formula unit tests: let users assert expected values for cells/ranges as a
+      "check sheet" action — Toolbar → Checks (`components/CheckSheetModal.tsx`, parser and
+      evaluator in `grid/checkSheet.ts`, tested)
 - [x] Dependency-graph visualizer — new "Graph" toolbar button opens a modal rendering the
        active sheet's dependency DAG (`tpt-lattice-evaluator::DependencyGraph::edges`) laid out in
        dependency-order columns (arrows point left-to-right); `tpt-lattice-wasm` exposes the graph
        via a `GetGraph` request and `EngineClient.getGraph`
-- [ ] Community template gallery/marketplace for shared sheet templates
+- [ ] Community template gallery/marketplace for shared sheet templates — *partly done*: an
+      in-app gallery of bundled templates (Toolbar → Templates, sourced from `examples/templates`)
+      is implemented. Community upload/sharing is deferred: it needs a hosted backend, accounts
+      and moderation.
