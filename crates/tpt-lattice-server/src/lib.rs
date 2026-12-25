@@ -110,6 +110,18 @@ pub struct ServerConfig {
     pub rate_limit_per_sec: u32,
     /// If set, each room's full op log is appended to `<dir>/<room>.log`.
     pub persistence_dir: Option<std::path::PathBuf>,
+    /// If true, cell ops without a stable `addr` are rejected instead of being
+    /// applied by their (position-based) coordinate. Off by default so clients
+    /// that predate addressing keep working; enable once they are retired.
+    pub require_cell_addr: bool,
+}
+
+/// True for a cell write or delete that carries no stable address.
+fn is_unaddressed_cell_op(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::SetCell { addr: None, .. } | Op::DeleteCell { addr: None, .. }
+    )
 }
 
 /// Shared server state: every document's hub and state, plus the config.
@@ -139,6 +151,8 @@ pub fn router(state: AppState) -> Router {
 /// Auth/origin are left open by default so the bundled frontend (which connects
 /// with no token) keeps working; set `TPT_LATTICE_TOKEN` / `TPT_LATTICE_DATA_DIR`
 /// env vars, or build a [`ServerConfig`] explicitly, to enable them.
+/// `TPT_LATTICE_REQUIRE_ADDR=1` rejects cell ops without a stable address (see
+/// [`ServerConfig::require_cell_addr`]).
 fn default_config() -> ServerConfig {
     ServerConfig {
         auth_token: std::env::var("TPT_LATTICE_TOKEN").ok(),
@@ -148,6 +162,8 @@ fn default_config() -> ServerConfig {
         persistence_dir: std::env::var("TPT_LATTICE_DATA_DIR")
             .ok()
             .map(std::path::PathBuf::from),
+        require_cell_addr: std::env::var("TPT_LATTICE_REQUIRE_ADDR")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
     }
 }
 
@@ -403,6 +419,9 @@ async fn handle_socket(socket: WebSocket, room: Room, state: AppState) {
             let Ok(op) = serde_json::from_str::<Op>(&text) else {
                 continue;
             };
+            if cfg.require_cell_addr && is_unaddressed_cell_op(&op) {
+                continue;
+            }
 
             // Fold the op into the room's state, then persist it (when a data
             // dir is set) so a restart can rebuild that state.
@@ -443,6 +462,19 @@ mod tests {
             clock: CrdtStore::new(1).clock().clone(),
             actor: 1,
         }
+    }
+
+    #[test]
+    fn require_addr_flags_only_unaddressed_cell_ops() {
+        let legacy = test_op();
+        assert!(is_unaddressed_cell_op(&legacy));
+
+        // Ops authored by the CRDT carry a stable address.
+        let addressed = CrdtStore::new(1).set_cell(
+            CellId::from_a1("A1"),
+            CellValue::Number(1.0),
+        );
+        assert!(!is_unaddressed_cell_op(&addressed));
     }
 
     #[tokio::test]
