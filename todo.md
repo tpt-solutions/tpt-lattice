@@ -486,7 +486,12 @@ with the engine worker and `tpt_lattice_wasm_bg.wasm` asset. Run `npm run dev` t
       `named_sheets_sync_to_peers`, `deleting_a_sheet_clears_it_on_peers`,
       `rename_moves_contents_on_peers`, `cross_sheet_formula_updates_when_the_other_sheet_changes`,
       `snapshot_carries_every_sheet_under_its_name`, `drop_removes_a_sheet_and_survives_replay`, and
-      `sheet_count_is_capped_per_room`. Known gaps:
-      - Presence cursors are not per-sheet; cursor messages carry no sheet name.
-      - A new empty sheet is not published until its first write, so peers see the tab only once content arrives.
-      - Clients and server must upgrade together: an old client cannot parse the sheet envelopes.
+      `sheet_count_is_capped_per_room`. A new sheet is announced at creation (`{"sheet", "create": true}`),
+      so peers show an empty tab before any write, and late joiners get it from the snapshot. Covered
+      by `new_sheet_reaches_peers_before_any_write`, `own_create_echo_does_not_resurrect_a_deleted_sheet`,
+      `empty_sheet_is_created_and_survives_snapshot`, and the e2e empty-sheet check. Known gap:
+      clients and server must upgrade together, since an old client cannot parse the sheet envelopes.
+- [x] **Presence cursors ignored the sheet, and never showed.** Cursor messages now carry their sheet,
+      and the grid shows only peers on the sheet being viewed. The `onRemoteCursor` option was never
+      called, so no remote cursor was drawn at all; it is wired now. Covered by
+      `a remote cursor reports the sheet it is on`.
