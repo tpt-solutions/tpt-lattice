@@ -65,11 +65,20 @@ export class EngineClient {
     return r.type === "Value" ? r.value : "Empty";
   }
 
-  /** Read many cells in one request; the result lines up with `cells`. */
-  async getCells(cells: string[]): Promise<CellValue[]> {
-    if (cells.length === 0) return [];
+  /**
+   * Read many cells in one request. `values` and `formulas` line up with
+   * `cells`; `formulas[i]` is the formula source for that cell, or null.
+   */
+  async getCells(
+    cells: string[]
+  ): Promise<{ values: CellValue[]; formulas: (string | null)[] }> {
+    if (cells.length === 0) return { values: [], formulas: [] };
     const r = await this.send({ type: "GetCells", cells });
-    return r.type === "Values" ? r.values : cells.map((): CellValue => "Empty");
+    if (r.type === "Values") return { values: r.values, formulas: r.formulas };
+    return {
+      values: cells.map((): CellValue => "Empty"),
+      formulas: cells.map(() => null),
+    };
   }
 
   /** Assign this replica a unique actor id (call once before editing). */

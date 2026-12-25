@@ -49,7 +49,7 @@ export interface CellAddr {
 export type Op =
   // `addr` (column id, row id) is the stable target and is authoritative when present;
   // `cell` is the author's coordinate. Ops from older clients omit `addr`.
-  | { SetCell: { cell: number; addr?: CellAddr; value: CellValue; clock: VectorClock; actor: number } }
+  | { SetCell: { cell: number; addr?: CellAddr; value: CellValue; formula?: string; clock: VectorClock; actor: number } }
   | { DeleteCell: { cell: number; addr?: CellAddr; clock: VectorClock; actor: number } }
   | { InsertRow: { id: string; after: string | null; clock: VectorClock; actor: number } }
   | { InsertColumn: { id: string; after: string | null; clock: VectorClock; actor: number } }
@@ -99,7 +99,7 @@ export type Request =
 // Responses returned by the engine worker, matching the Rust `Response` enum.
 export type Response =
   | { type: "Value"; value: CellValue }
-  | { type: "Values"; values: CellValue[] }
+  | { type: "Values"; values: CellValue[]; formulas: (string | null)[] }
   | { type: "Ok" }
   | { type: "Evaluated" }
   | { type: "OpsAccepted"; count: number }

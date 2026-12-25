@@ -157,6 +157,18 @@ try {
   check(cGrid.ok, `late joiner's grid matches A's (${cGrid.want.filter(Boolean).length} filled cells)`);
   if (!cGrid.ok) console.log("  A:", JSON.stringify(cGrid.want), "\n  C:", JSON.stringify(cGrid.got));
 
+  // 6. A formula typed on one client stays live on the other: editing its input
+  // updates the dependent cell on both clients.
+  await writeCell(A, 0, 11, "2");
+  await writeCell(A, 1, 11, "=A12*3");
+  let formula = await waitForAll([A, B], 1, 11, "6");
+  check(formula.every((v) => v === "6"), `formula B12 =A12*3 shows 6 on both: ${JSON.stringify(formula)}`);
+  const sourceOnB = await B.page.locator("#cell-B12").getAttribute("data-formula");
+  check(sourceOnB === "=A12*3", `B learns B12 is a formula: ${JSON.stringify(sourceOnB)}`);
+  await writeCell(A, 0, 11, "5");
+  formula = await waitForAll([A, B], 1, 11, "15");
+  check(formula.every((v) => v === "15"), `formula follows its input after an edit: ${JSON.stringify(formula)}`);
+
   for (const c of [A, B, C]) {
     if (c.errors.length) console.log(`errors on ${c.name}:`, c.errors.slice(0, 5));
   }

@@ -238,8 +238,28 @@ export function App() {
       }
     }
     // One round trip for the whole viewport instead of one per cell.
-    const values = await engine.getCells(addrs);
+    const { values, formulas: sources } = await engine.getCells(addrs);
     coords.forEach(([c, r], i) => updateCell(c, r, values[i]));
+    // Formula cells are learned from the engine, so a cell typed on another
+    // replica is still recognized as a formula here.
+    setFormulas((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      coords.forEach(([c, r], i) => {
+        const k = key(c, r);
+        const src = sources[i];
+        if (src != null) {
+          if (next[k] !== src) {
+            next[k] = src;
+            changed = true;
+          }
+        } else if (k in next) {
+          delete next[k];
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
   };
 
   const evaluateAndRefresh = async () => {

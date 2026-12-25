@@ -54,16 +54,16 @@ export function AccessibleGrid(props: AccessibleGridProps) {
     return [...set].sort((a, b) => a - b);
   };
 
-  const cellValue = (c: number, r: number): CellValue => {
-    const k = cellKey(c, r);
-    const f = props.formulas()[k];
-    if (f !== undefined) return { Text: f };
-    return props.store.cells[k] ?? "Empty";
-  };
+  // The text is the computed value, matching what the canvas draws. A formula's
+  // source is exposed separately, in the label and in `data-formula`.
+  const cellValue = (c: number, r: number): CellValue =>
+    props.store.cells[cellKey(c, r)] ?? "Empty";
 
   const label = (c: number, r: number) => {
     const a1 = toA1(c, r);
     const v = cellValue(c, r);
+    const f = props.formulas()[cellKey(c, r)];
+    if (f !== undefined) return `${a1}, formula ${f}: ${valueText(v)}`;
     if (v === "Empty") return `${a1}, empty`;
     const text = valueText(v);
     const kind = isError(v) ? "error" : typeof v;
@@ -87,6 +87,7 @@ export function AccessibleGrid(props: AccessibleGridProps) {
                     role="gridcell"
                     aria-selected={selected}
                     aria-label={label(c, r)}
+                    data-formula={props.formulas()[cellKey(c, r)]}
                     style={active ? "font-weight:bold;" : undefined}
                   >
                     {valueText(cellValue(c, r))}
