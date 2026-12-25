@@ -525,7 +525,9 @@ impl LatticeEngine {
                         // A remote op may not write into a local branch: branch
                         // names are private, so refuse rather than mix them.
                         if let Some(clash) = parsed.iter().find_map(|m| match m {
-                            WireMsg::Op(e) if state.sheets.get(&e.sheet).is_some_and(|s| !s.synced) => {
+                            WireMsg::Op(e)
+                                if state.sheets.get(&e.sheet).is_some_and(|s| !s.synced) =>
+                            {
                                 Some(e.sheet.clone())
                             }
                             _ => None,
@@ -560,7 +562,8 @@ impl LatticeEngine {
                                         state.sheets.remove(&sheet);
                                         state.branches.remove(&sheet);
                                         if state.active == sheet {
-                                            state.active = state.sheets.keys().min().cloned().unwrap();
+                                            state.active =
+                                                state.sheets.keys().min().cloned().unwrap();
                                         }
                                         touched.retain(|n| *n != sheet);
                                     }
@@ -737,8 +740,12 @@ impl LatticeEngine {
                 let seed = state.retired_clocks.get(&to).cloned();
                 let mut moved = new_sheet(state.actor, seed.as_ref(), synced);
                 moved.engine = engine;
-                let mut ids: std::collections::HashSet<CellId> =
-                    moved.engine.iter_cells().into_iter().map(|(id, _)| id).collect();
+                let mut ids: std::collections::HashSet<CellId> = moved
+                    .engine
+                    .iter_cells()
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
                 ids.extend(moved.engine.list_formulas().into_iter().map(|(id, _)| id));
                 for id in ids {
                     moved.publish_cell(id);
@@ -1137,10 +1144,16 @@ pub struct SheetOp {
 pub enum WireMsg {
     Op(SheetOp),
     /// `actor` removed `sheet`. Peers remove it too.
-    Drop { sheet: String, actor: ActorId },
+    Drop {
+        sheet: String,
+        actor: ActorId,
+    },
     /// `actor` created `sheet`. Sent at creation, so peers see an empty sheet
     /// before anything is written to it.
-    Create { sheet: String, actor: ActorId },
+    Create {
+        sheet: String,
+        actor: ActorId,
+    },
 }
 
 /// Wire shape of [`WireMsg::Drop`].
@@ -1237,8 +1250,12 @@ fn new_sheet(actor: ActorId, seed: Option<&VectorClock>, synced: bool) -> SheetS
 
 /// Every cell id that holds a value or a formula in the sheet's CRDT.
 fn sheet_cell_ids(sheet: &SheetState) -> Vec<CellId> {
-    let mut ids: std::collections::HashSet<CellId> =
-        sheet.crdt.iter_cells().into_iter().map(|(id, _)| id).collect();
+    let mut ids: std::collections::HashSet<CellId> = sheet
+        .crdt
+        .iter_cells()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
     ids.extend(sheet.crdt.iter_formulas().into_iter().map(|(id, _)| id));
     ids.into_iter().collect()
 }
@@ -1407,7 +1424,10 @@ mod wasm_tests {
         engine.handle(r#"{"type":"SelectSheet","name":"Sheet1"}"#);
         engine.handle(r#"{"type":"TakeOutbox"}"#); // discard the pre-merge edits
         let merged = engine.handle(r#"{"type":"MergeBranch","name":"b"}"#);
-        assert!(merged.contains("\"Ok\"") || merged.contains("conflicts"), "merged={merged}");
+        assert!(
+            merged.contains("\"Ok\"") || merged.contains("conflicts"),
+            "merged={merged}"
+        );
         let got = engine.handle(r#"{"type":"GetCell","cell":"A2"}"#);
         assert!(got.contains("\"Number\":7"), "parent after merge: {got}");
 
@@ -1436,7 +1456,9 @@ mod wasm_tests {
         engine.handle(r#"{"type":"SetCell","cell":"A1","value":{"Number":2}}"#);
         engine.handle(r#"{"type":"SetFormula","cell":"A2","formula":"=A1*3"}"#);
         engine.handle(r#"{"type":"Evaluate"}"#);
-        assert!(engine.handle(r#"{"type":"GetCell","cell":"A2"}"#).contains("\"Number\":6"));
+        assert!(engine
+            .handle(r#"{"type":"GetCell","cell":"A2"}"#)
+            .contains("\"Number\":6"));
 
         let mut other = tpt_lattice_crdt::CrdtStore::new(2);
         let op = other.set_cell(CellId::from_a1("B1"), CellValue::Number(9.0));
@@ -1448,7 +1470,10 @@ mod wasm_tests {
         engine.handle(&apply);
         engine.handle(r#"{"type":"Evaluate"}"#);
         let got = engine.handle(r#"{"type":"GetCell","cell":"A2"}"#);
-        assert!(got.contains("\"Number\":6"), "formula lost after remote op: {got}");
+        assert!(
+            got.contains("\"Number\":6"),
+            "formula lost after remote op: {got}"
+        );
     }
 
     #[wasm_bindgen_test]
@@ -1471,13 +1496,18 @@ mod wasm_tests {
         peer.handle(r#"{"type":"Init","actor":2}"#);
         peer.handle(&serde_json::json!({ "type": "ApplyOps", "ops": texts }).to_string());
         peer.handle(r#"{"type":"Evaluate"}"#);
-        assert!(peer.handle(r#"{"type":"GetCell","cell":"A2"}"#).contains("\"Number\":6"));
+        assert!(peer
+            .handle(r#"{"type":"GetCell","cell":"A2"}"#)
+            .contains("\"Number\":6"));
 
         // The formula arrived as a formula, so a later edit to its input updates it.
         peer.handle(r#"{"type":"SetCell","cell":"A1","value":{"Number":5}}"#);
         peer.handle(r#"{"type":"Evaluate"}"#);
         let got = peer.handle(r#"{"type":"GetCell","cell":"A2"}"#);
-        assert!(got.contains("\"Number\":15"), "peer formula is static: {got}");
+        assert!(
+            got.contains("\"Number\":15"),
+            "peer formula is static: {got}"
+        );
     }
 
     #[wasm_bindgen_test]
@@ -1491,7 +1521,10 @@ mod wasm_tests {
         engine.handle(r#"{"type":"SetCell","cell":"A2","value":{"Number":7}}"#);
         engine.handle(r#"{"type":"SelectSheet","name":"Sheet1"}"#);
         let outbox = engine.handle(r#"{"type":"TakeOutbox"}"#);
-        assert!(outbox.contains("\"ops\":[]"), "branch edit leaked: {outbox}");
+        assert!(
+            outbox.contains("\"ops\":[]"),
+            "branch edit leaked: {outbox}"
+        );
     }
 
     #[wasm_bindgen_test]
@@ -1547,7 +1580,10 @@ mod wasm_tests {
         author.handle(r#"{"type":"SelectSheet","name":"Data"}"#);
         author.handle(r#"{"type":"SetCell","cell":"A1","value":{"Number":4}}"#);
         let wire = drain_wire(&author);
-        assert!(wire.iter().any(|w| w.contains("\"sheet\":\"Data\"")), "{wire:?}");
+        assert!(
+            wire.iter().any(|w| w.contains("\"sheet\":\"Data\"")),
+            "{wire:?}"
+        );
 
         // The peer has never heard of "Data": the op creates it.
         let peer = super::LatticeEngine::new();
@@ -1624,7 +1660,10 @@ mod wasm_tests {
         let drop = r#"{"sheet":"Data","drop":true,"actor":1}"#;
         engine.handle(&serde_json::json!({ "type": "ApplyOps", "ops": [drop] }).to_string());
         let after = engine.handle(r#"{"type":"ListSheets"}"#);
-        assert!(after.contains("\"Data\""), "recreated sheet was removed: {after}");
+        assert!(
+            after.contains("\"Data\""),
+            "recreated sheet was removed: {after}"
+        );
     }
 
     #[wasm_bindgen_test]
