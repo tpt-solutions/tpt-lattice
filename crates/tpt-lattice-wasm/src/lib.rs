@@ -542,6 +542,13 @@ impl LatticeEngine {
                                         touched.push(sheet);
                                     }
                                 }
+                                WireMsg::Create { sheet, actor } => {
+                                    // Our own creates come back as echoes: the sheet
+                                    // may have been deleted since, so do not revive it.
+                                    if actor != state.actor {
+                                        ensure_synced_sheet(&mut state, &sheet);
+                                    }
+                                }
                                 WireMsg::Drop { sheet, actor } => {
                                     // Our own drops come back as echoes; they were
                                     // applied when made, and a sheet recreated since
@@ -689,6 +696,8 @@ impl LatticeEngine {
                 let seed = state.retired_clocks.get(&name).cloned();
                 let sheet = new_sheet(state.actor, seed.as_ref(), true);
                 state.sheets.insert(name.clone(), sheet);
+                let actor = state.actor;
+                state.retired.push(WireMsg::Create { sheet: name, actor });
                 Response::Ok
             }
             Request::DeleteSheet { name } => {
@@ -718,6 +727,13 @@ impl LatticeEngine {
                 let synced = old.synced;
                 let engine = std::mem::replace(&mut old.engine, Evaluator::new());
                 retire_sheet(&mut state, &from, old);
+                if synced {
+                    let actor = state.actor;
+                    state.retired.push(WireMsg::Create {
+                        sheet: to.clone(),
+                        actor,
+                    });
+                }
                 let seed = state.retired_clocks.get(&to).cloned();
                 let mut moved = new_sheet(state.actor, seed.as_ref(), synced);
                 moved.engine = engine;
@@ -1122,6 +1138,9 @@ pub enum WireMsg {
     Op(SheetOp),
     /// `actor` removed `sheet`. Peers remove it too.
     Drop { sheet: String, actor: ActorId },
+    /// `actor` created `sheet`. Sent at creation, so peers see an empty sheet
+    /// before anything is written to it.
+    Create { sheet: String, actor: ActorId },
 }
 
 /// Wire shape of [`WireMsg::Drop`].
@@ -1132,6 +1151,14 @@ struct DropSheet {
     actor: ActorId,
 }
 
+/// Wire shape of [`WireMsg::Create`].
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CreateSheet {
+    sheet: String,
+    create: bool,
+    actor: ActorId,
+}
+
 impl serde::Serialize for WireMsg {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -1139,6 +1166,12 @@ impl serde::Serialize for WireMsg {
             WireMsg::Drop { sheet, actor } => DropSheet {
                 sheet: sheet.clone(),
                 drop: true,
+                actor: *actor,
+            }
+            .serialize(s),
+            WireMsg::Create { sheet, actor } => CreateSheet {
+                sheet: sheet.clone(),
+                create: true,
                 actor: *actor,
             }
             .serialize(s),
@@ -1167,6 +1200,17 @@ fn parse_wire(text: &str) -> Result<WireMsg, String> {
             return Ok(WireMsg::Drop {
                 sheet: d.sheet,
                 actor: d.actor,
+            });
+        }
+    }
+    if let Ok(c) = serde_json::from_str::<CreateSheet>(text) {
+        if c.create {
+            if !valid_sheet_name(&c.sheet) {
+                return Err(format!("invalid sheet name {:?}", c.sheet));
+            }
+            return Ok(WireMsg::Create {
+                sheet: c.sheet,
+                actor: c.actor,
             });
         }
     }
@@ -1515,6 +1559,38 @@ mod wasm_tests {
         assert!(peer
             .handle(r#"{"type":"GetCell","cell":"A1"}"#)
             .contains("\"Number\":4"));
+    }
+
+    #[wasm_bindgen_test]
+    fn new_sheet_reaches_peers_before_any_write() {
+        let author = super::LatticeEngine::new();
+        author.handle(r#"{"type":"Init","actor":1}"#);
+        author.handle(r#"{"type":"NewSheet","name":"Empty"}"#);
+        let wire = drain_wire(&author);
+        assert!(
+            wire.iter()
+                .any(|w| w.contains("\"sheet\":\"Empty\"") && w.contains("\"create\":true")),
+            "{wire:?}"
+        );
+
+        let peer = super::LatticeEngine::new();
+        peer.handle(r#"{"type":"Init","actor":2}"#);
+        apply_wire(&peer, wire);
+        let sheets = peer.handle(r#"{"type":"ListSheets"}"#);
+        assert!(sheets.contains("Empty"), "peer sheets: {sheets}");
+    }
+
+    #[wasm_bindgen_test]
+    fn own_create_echo_does_not_resurrect_a_deleted_sheet() {
+        let author = super::LatticeEngine::new();
+        author.handle(r#"{"type":"Init","actor":1}"#);
+        author.handle(r#"{"type":"NewSheet","name":"Gone"}"#);
+        let created = drain_wire(&author);
+        author.handle(r#"{"type":"DeleteSheet","name":"Gone"}"#);
+        // The server echoes our create back after we have already deleted it.
+        apply_wire(&author, created);
+        let sheets = author.handle(r#"{"type":"ListSheets"}"#);
+        assert!(!sheets.contains("Gone"), "resurrected: {sheets}");
     }
 
     #[wasm_bindgen_test]

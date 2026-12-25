@@ -98,9 +98,17 @@ struct DropSheet {
     drop: bool,
 }
 
-/// One wire message: an op for a sheet, or the removal of a sheet.
+/// A sheet creation, sent when a sheet is made so peers see it before any write.
+#[derive(Deserialize)]
+struct CreateSheet {
+    sheet: String,
+    create: bool,
+}
+
+/// One wire message: an op for a sheet, the creation of a sheet, or its removal.
 enum WireMsg {
     Op(SheetOp),
+    Create { sheet: String },
     Drop { sheet: String },
 }
 
@@ -117,6 +125,10 @@ fn parse_wire(text: &str) -> Option<WireMsg> {
     if let Ok(d) = serde_json::from_str::<DropSheet>(text) {
         return (d.drop && valid_sheet_name(&d.sheet)).then_some(WireMsg::Drop { sheet: d.sheet });
     }
+    if let Ok(c) = serde_json::from_str::<CreateSheet>(text) {
+        return (c.create && valid_sheet_name(&c.sheet))
+            .then_some(WireMsg::Create { sheet: c.sheet });
+    }
     serde_json::from_str::<Op>(text).ok().map(|op| {
         WireMsg::Op(SheetOp {
             sheet: DEFAULT_SHEET.to_string(),
@@ -131,6 +143,15 @@ fn apply_wire(stores: &mut HashMap<String, CrdtStore>, msg: WireMsg) -> bool {
     match msg {
         WireMsg::Drop { sheet } => {
             stores.remove(&sheet);
+            true
+        }
+        WireMsg::Create { sheet } => {
+            if !stores.contains_key(&sheet) && stores.len() >= MAX_SHEETS_PER_ROOM {
+                return false;
+            }
+            stores
+                .entry(sheet)
+                .or_insert_with(|| CrdtStore::new(SERVER_ACTOR));
             true
         }
         WireMsg::Op(env) => {
@@ -152,6 +173,11 @@ fn snapshot_lines(stores: &HashMap<String, CrdtStore>) -> Vec<String> {
     entries.sort_by(|a, b| a.0.cmp(b.0));
     let mut lines = Vec::new();
     for (name, store) in entries {
+        // The creation line comes first, so a sheet with no cells still reaches
+        // a late joiner.
+        lines.push(
+            serde_json::json!({ "sheet": name, "create": true, "actor": SERVER_ACTOR }).to_string(),
+        );
         for op in store.snapshot_ops() {
             if let Ok(line) = serde_json::to_string(&SheetOp {
                 sheet: name.clone(),
@@ -820,6 +846,29 @@ mod tests {
     }
 
     #[test]
+    fn empty_sheet_is_created_and_survives_snapshot() {
+        let mut stores: HashMap<String, CrdtStore> = HashMap::new();
+        let msg = parse_wire(r#"{"sheet":"Empty","create":true,"actor":1}"#).unwrap();
+        assert!(matches!(msg, WireMsg::Create { .. }));
+        assert!(apply_wire(&mut stores, msg));
+        assert!(stores.contains_key("Empty"));
+
+        // A late joiner learns about the sheet even though it holds no cells.
+        let room = Room {
+            name: "doc".into(),
+            hub: Arc::new(broadcast::channel::<String>(16).0),
+            stores: Arc::new(Mutex::new(stores)),
+            next_id: Arc::new(AtomicU32::new(1)),
+        };
+        let msgs = snapshot_messages(&room);
+        let mut joined: HashMap<String, CrdtStore> = HashMap::new();
+        for msg in &msgs {
+            apply_wire(&mut joined, parse_wire(msg).unwrap());
+        }
+        assert!(joined.contains_key("Empty"), "{msgs:?}");
+    }
+
+    #[test]
     fn bare_ops_belong_to_sheet1_and_bad_names_are_rejected() {
         let bare = serde_json::to_string(&test_op()).unwrap();
         assert_eq!(sheet_of(&parse_wire(&bare).unwrap()), "Sheet1");
@@ -853,7 +902,7 @@ mod tests {
     fn sheet_of(msg: &WireMsg) -> &str {
         match msg {
             WireMsg::Op(env) => &env.sheet,
-            WireMsg::Drop { sheet } => sheet,
+            WireMsg::Create { sheet } | WireMsg::Drop { sheet } => sheet,
         }
     }
 

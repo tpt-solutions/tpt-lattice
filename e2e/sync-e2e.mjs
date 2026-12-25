@@ -169,6 +169,41 @@ try {
   formula = await waitForAll([A, B], 1, 11, "15");
   check(formula.every((v) => v === "15"), `formula follows its input after an edit: ${JSON.stringify(formula)}`);
 
+  // 7. A named sheet added on one client shows up as a tab on the other, and its
+  // contents sync. A adds a sheet (the app names it Sheet2), writes A1, then B
+  // switches to that tab and reads the value.
+  await A.page.getByTitle("Add sheet").click();
+  await A.page.waitForTimeout(300);
+  await writeCell(A, 0, 0, "99");
+  const tabOnB = B.page.getByRole("button", { name: "Sheet2", exact: true });
+  let tabSeen = false;
+  for (let deadline = Date.now() + 20_000; Date.now() < deadline; ) {
+    if (await tabOnB.count()) { tabSeen = true; break; }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  check(tabSeen, "a sheet added on A appears as a tab on B");
+  let sheetValue = "";
+  if (tabSeen) {
+    await tabOnB.click();
+    for (let deadline = Date.now() + 20_000; Date.now() < deadline; ) {
+      sheetValue = await text(B, 0, 0);
+      if (sheetValue === "99") break;
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+  check(sheetValue === "99", `contents of the new sheet reach B: B A1=${JSON.stringify(sheetValue)}`);
+
+  // 8. An empty sheet, created but never written to, still appears as a tab on
+  // the other client. A adds a sheet (the app names it Sheet3) and writes nothing.
+  await A.page.getByTitle("Add sheet").click();
+  const emptyTabOnB = B.page.getByRole("button", { name: "Sheet3", exact: true });
+  let emptyTabSeen = false;
+  for (let deadline = Date.now() + 20_000; Date.now() < deadline; ) {
+    if (await emptyTabOnB.count()) { emptyTabSeen = true; break; }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  check(emptyTabSeen, "an empty sheet created on A appears as a tab on B before any write");
+
   for (const c of [A, B, C]) {
     if (c.errors.length) console.log(`errors on ${c.name}:`, c.errors.slice(0, 5));
   }

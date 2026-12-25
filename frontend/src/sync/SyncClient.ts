@@ -1,5 +1,5 @@
 import type { EngineClient } from "../engine/engineClient";
-import type { Op, SheetDrop, SheetOp, WireMsg } from "../types";
+import type { Op, SheetCreate, SheetDrop, SheetOp, WireMsg } from "../types";
 import { OpLog } from "./opQueue";
 
 export interface SyncClientOptions {
@@ -134,6 +134,7 @@ export class SyncClient {
       id?: number;
       sheet?: string;
       drop?: boolean;
+      create?: boolean;
       op?: unknown;
     };
     if (m && m.type === "welcome" && typeof m.id === "number") {
@@ -155,6 +156,17 @@ export class SyncClient {
       void this.opts.engine
         .applyOps([drop])
         .catch((err) => console.warn("failed to apply sheet removal", err));
+      this.opts.onRemoteSheets?.();
+      return;
+    }
+    // A sheet creation. Our own echo is already in place; a remote one adds an
+    // empty tab that the peer's first write would otherwise be the only thing to show.
+    if (m && m.create === true && typeof m.sheet === "string") {
+      const created = msg as SheetCreate;
+      if (created.actor === this.actor) return;
+      void this.opts.engine
+        .applyOps([created])
+        .catch((err) => console.warn("failed to apply sheet creation", err));
       this.opts.onRemoteSheets?.();
       return;
     }

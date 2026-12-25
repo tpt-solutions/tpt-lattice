@@ -69,8 +69,15 @@ export interface SheetDrop {
   actor: number;
 }
 
-/** Anything the sync server relays: a sheet-tagged op or a sheet removal. */
-export type WireMsg = SheetOp | SheetDrop;
+/** A sheet created by `actor`. Sent at creation so peers show it before any write. */
+export interface SheetCreate {
+  sheet: string;
+  create: true;
+  actor: number;
+}
+
+/** Anything the sync server relays: a sheet-tagged op, a sheet creation, or a removal. */
+export type WireMsg = SheetOp | SheetCreate | SheetDrop;
 
 // Requests sent to the engine worker. Externally tagged with a `"type"` field,
 // matching `#[serde(tag = "type")]` on the Rust `Request` enum.
