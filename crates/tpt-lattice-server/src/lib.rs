@@ -260,6 +260,40 @@ fn append_history(path: &Path, op: &str) {
     }
 }
 
+/// Logs with at least this many lines are candidates for compaction at load.
+const COMPACT_MIN_LINES: usize = 10_000;
+
+/// Rewrite a room's log as its current snapshot ops when it has grown well
+/// past that size. Every superseded write stays in the log otherwise, so the
+/// file grows without bound. The rewrite goes to a temp file that is synced and
+/// then renamed over the log, so a crash leaves either the old or the new log.
+/// Returns true if the log was rewritten.
+fn compact_log_if_needed(
+    path: &Path,
+    store: &CrdtStore,
+    line_count: usize,
+    min_lines: usize,
+) -> std::io::Result<bool> {
+    let snapshot = store.snapshot_ops();
+    if line_count < min_lines || line_count <= 2 * snapshot.len() {
+        return Ok(false);
+    }
+    let tmp = path.with_extension("log.tmp");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        for op in &snapshot {
+            let line = serde_json::to_string(op)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            f.write_all(line.as_bytes())?;
+            f.write_all(b"\n")?;
+        }
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(true)
+}
+
 /// Path of a room's on-disk op log, when persistence is configured.
 fn room_log_path(config: &ServerConfig, room_name: &str) -> Option<std::path::PathBuf> {
     config
@@ -279,11 +313,17 @@ fn load_or_create_room(state: &AppState, name: &str) -> Room {
     let (tx, _rx) = broadcast::channel::<String>(HUB_CAPACITY);
     let mut store = CrdtStore::new(SERVER_ACTOR);
     if let Some(path) = room_log_path(&state.config, name) {
-        for line in read_log(&path) {
+        let lines = read_log(&path);
+        for line in &lines {
             // Invalid lines were never stored, but skip them defensively.
-            if let Ok(op) = serde_json::from_str::<Op>(&line) {
+            if let Ok(op) = serde_json::from_str::<Op>(line) {
                 store.apply(op);
             }
+        }
+        // Compact before any append: this runs under the rooms lock, so no
+        // writer can be racing the rewrite. A failed compaction keeps the log.
+        if let Err(e) = compact_log_if_needed(&path, &store, lines.len(), COMPACT_MIN_LINES) {
+            eprintln!("log compaction failed for room {name}: {e}");
         }
     }
     let room = Room {
@@ -549,6 +589,67 @@ mod tests {
         // writes collapse to one cell.
         let room = load_or_create_room(&state, "doc");
         assert_eq!(lock(&room.store).iter_cells().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_shrinks_log_and_keeps_state() {
+        let dir = std::env::temp_dir().join(format!("tpt-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = ServerConfig {
+            persistence_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let path = room_log_path(&config, "doc").unwrap();
+
+        // 30 overwrites of one cell: 30 log lines, one live value.
+        let mut author = CrdtStore::new(1);
+        for i in 0..30 {
+            let op = author.set_cell(CellId::from_a1("A1"), CellValue::Number(i as f64));
+            append_history(&path, &serde_json::to_string(&op).unwrap());
+        }
+        let lines = read_log(&path);
+        assert_eq!(lines.len(), 30);
+
+        let mut store = CrdtStore::new(SERVER_ACTOR);
+        for line in &lines {
+            store.apply(serde_json::from_str::<Op>(line).unwrap());
+        }
+        assert!(compact_log_if_needed(&path, &store, lines.len(), 10).unwrap());
+
+        // Far fewer lines now, and a fresh load reproduces the same state.
+        let compacted = read_log(&path);
+        assert!(compacted.len() < 30, "still {} lines", compacted.len());
+        let mut reloaded = CrdtStore::new(SERVER_ACTOR);
+        for line in &compacted {
+            reloaded.apply(serde_json::from_str::<Op>(line).unwrap());
+        }
+        assert_eq!(reloaded.iter_cells(), store.iter_cells());
+        assert_eq!(
+            reloaded.get_cell(CellId::from_a1("A1")),
+            CellValue::Number(29.0)
+        );
+        assert!(!path.with_extension("log.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn small_logs_are_not_compacted() {
+        let dir = std::env::temp_dir().join(format!("tpt-nocompact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = ServerConfig {
+            persistence_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let path = room_log_path(&config, "doc").unwrap();
+        let payload = serde_json::to_string(&test_op()).unwrap();
+        for _ in 0..3 {
+            append_history(&path, &payload);
+        }
+        let before = std::fs::read(&path).unwrap();
+        let store = CrdtStore::new(SERVER_ACTOR);
+        assert!(!compact_log_if_needed(&path, &store, 3, 10).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
