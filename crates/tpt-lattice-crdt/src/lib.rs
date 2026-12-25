@@ -103,8 +103,14 @@ pub enum Op {
         /// clients that predate addressing, which fall back to `cell`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         addr: Option<CellAddr>,
-        /// New value.
+        /// New value. For a formula cell this is the value computed by the author,
+        /// which lets replicas that do not evaluate formulas still show something.
         value: CellValue,
+        /// Formula source (with a leading `=`) when the cell is a formula. Travels
+        /// with the value under the same last-writer-wins precedence. Absent on
+        /// ops from clients that predate formula sync.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        formula: Option<String>,
         /// Causal timestamp.
         clock: VectorClock,
         /// Authoring actor.
@@ -235,6 +241,8 @@ pub struct CrdtStore {
     /// Source of truth for [`CrdtStore::snapshot_ops`]; kept in step with
     /// `cells`/`cell_clock`.
     cell_ops: HashMap<(Ulid, Ulid), Op>,
+    /// Formula source for cells whose winning op carries one.
+    formulas: HashMap<(Ulid, Ulid), String>,
     /// Original `InsertRow` ops by id (never superseded).
     row_ops: BTreeMap<Ulid, Op>,
     /// Original `InsertColumn` ops by id.
@@ -280,12 +288,19 @@ impl CrdtStore {
 
     /// Author a `SetCell` op for `cell` and apply it locally.
     pub fn set_cell(&mut self, cell: CellId, value: CellValue) -> Op {
+        self.write_cell(cell, value, None)
+    }
+
+    /// Author a `SetCell` that stores `value` and, when given, the formula that
+    /// produced it. Applied locally, like [`CrdtStore::set_cell`].
+    pub fn write_cell(&mut self, cell: CellId, value: CellValue, formula: Option<String>) -> Op {
         let clock = self.clock.tick(self.actor);
         let addr = Some(self.addr_of(cell));
         let op = Op::SetCell {
             cell,
             addr,
             value,
+            formula,
             clock,
             actor: self.actor,
         };
@@ -460,11 +475,19 @@ impl CrdtStore {
         let source = op.clone();
         match op {
             Op::SetCell {
-                cell, value, addr, ..
+                cell,
+                value,
+                addr,
+                formula,
+                ..
             } => {
                 let key = self.resolve_key(cell, addr);
                 if !self.is_dead(key) && self.cell_clock.get(&key).map_or(true, |c| prec >= *c) {
                     self.cells.insert(key, value);
+                    match formula {
+                        Some(f) => self.formulas.insert(key, f),
+                        None => self.formulas.remove(&key),
+                    };
                     self.cell_clock.insert(key, prec);
                     self.cell_ops.insert(key, source);
                 }
@@ -473,6 +496,7 @@ impl CrdtStore {
                 let key = self.resolve_key(cell, addr);
                 if !self.is_dead(key) && self.cell_clock.get(&key).map_or(true, |c| prec >= *c) {
                     self.cells.remove(&key);
+                    self.formulas.remove(&key);
                     self.cell_clock.insert(key, prec);
                     self.cell_ops.insert(key, source);
                 }
@@ -572,11 +596,16 @@ impl CrdtStore {
             let cell = CellId::from_rc(self.col_index(cu), self.row_index(ru));
             match op {
                 Op::SetCell {
-                    value, clock, actor, ..
+                    value,
+                    formula,
+                    clock,
+                    actor,
+                    ..
                 } => ops.push(Op::SetCell {
                     cell,
                     addr: Some(CellAddr { col: cu, row: ru }),
                     value: value.clone(),
+                    formula: formula.clone(),
                     clock: clock.clone(),
                     actor: *actor,
                 }),
@@ -605,6 +634,23 @@ impl CrdtStore {
     pub fn get_cell(&self, id: CellId) -> CellValue {
         let key = self.ulid_key(id);
         self.cells.get(&key).cloned().unwrap_or(CellValue::Empty)
+    }
+
+    /// The formula source stored for `id`, if its winning write was a formula.
+    pub fn formula(&self, id: CellId) -> Option<String> {
+        self.formulas.get(&self.ulid_key(id)).cloned()
+    }
+
+    /// Every `(cell, formula source)` pair currently stored.
+    pub fn iter_formulas(&self) -> Vec<(CellId, String)> {
+        self.formulas
+            .iter()
+            .map(|(&(cu, ru), f)| {
+                let c = self.col_index(cu);
+                let r = self.row_index(ru);
+                (CellId::from_rc(c, r), f.clone())
+            })
+            .collect()
     }
 
     /// Number of materialized rows.
@@ -899,12 +945,39 @@ mod tests {
     }
 
     #[test]
+    fn formula_travels_with_value_and_is_cleared_by_overwrite() {
+        let mut a = CrdtStore::new(1);
+        let mut b = CrdtStore::new(2);
+        let cell = CellId::from_rc(0, 0);
+        b.apply(a.write_cell(cell, CellValue::Number(6.0), Some("=A2*3".into())));
+        assert_eq!(b.formula(cell), Some("=A2*3".to_string()));
+        assert_eq!(b.get_cell(cell), CellValue::Number(6.0));
+
+        // A later plain value replaces the formula on every replica.
+        b.apply(a.set_cell(cell, CellValue::Number(1.0)));
+        assert_eq!(b.formula(cell), None);
+
+        // A snapshot carries the formula to a late joiner.
+        a.write_cell(CellId::from_rc(1, 1), CellValue::Number(2.0), Some("=1+1".into()));
+        let mut late = CrdtStore::new(3);
+        for op in a.snapshot_ops() {
+            late.apply(op);
+        }
+        assert_eq!(
+            late.formula(CellId::from_rc(1, 1)),
+            Some("=1+1".to_string())
+        );
+        assert_eq!(late.iter_formulas().len(), 1);
+    }
+
+    #[test]
     fn legacy_ops_without_addr_still_apply_by_coordinate() {
         let mut a = CrdtStore::new(1);
         let legacy = Op::SetCell {
             cell: CellId::from_rc(2, 3),
             addr: None,
             value: CellValue::Number(4.0),
+            formula: None,
             clock: a.clock().clone(),
             actor: 1,
         };

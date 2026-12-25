@@ -499,6 +499,7 @@ mod tests {
             cell: CellId::from_a1("A1"),
             addr: None,
             value: CellValue::Number(1.0),
+            formula: None,
             clock: CrdtStore::new(1).clock().clone(),
             actor: 1,
         }

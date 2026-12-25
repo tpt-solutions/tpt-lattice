@@ -217,6 +217,11 @@ impl Evaluator {
         Ok(())
     }
 
+    /// The formula source (with its leading `=`) attached to `id`, if any.
+    pub fn formula_source(&self, id: CellId) -> Option<&str> {
+        self.formulas_src.get(&id).map(String::as_str)
+    }
+
     /// The raw formula attached to `id`, if any.
     pub fn get_formula(&self, id: CellId) -> Option<&Formula> {
         self.formulas.get(&id)

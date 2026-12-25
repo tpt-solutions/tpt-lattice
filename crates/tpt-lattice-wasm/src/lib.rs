@@ -172,9 +172,11 @@ pub enum Response {
     Value {
         value: CellValue,
     },
-    /// Values for a `GetCells` request, in the same order as the request.
+    /// Values for a `GetCells` request, in the same order as the request. Each
+    /// entry in `formulas` is that cell's formula source, or null.
     Values {
         values: Vec<CellValue>,
+        formulas: Vec<Option<String>>,
     },
     Ok,
     Evaluated,
@@ -290,11 +292,31 @@ impl Default for SheetState {
 impl SheetState {
     /// Rebuild the evaluator from the CRDT's materialized cells (used after any
     /// structural edit or remote op merge, since those shift/rewrite content).
+    /// Formula cells are restored as formulas and then evaluated, so they stay
+    /// live rather than freezing at the value the author computed.
     fn rematerialize(&mut self) {
         self.engine = Evaluator::new();
+        plugin::register_plugins_on(&mut self.engine);
         for (id, value) in crdt_cells(&self.crdt) {
             self.engine.set_value(id, value);
         }
+        for (id, src) in self.crdt.iter_formulas() {
+            let _ = self.engine.set_formula(id, &src);
+        }
+        let _ = self.engine.evaluate();
+    }
+
+    /// Publish the current state of `id` (value and formula, as the engine holds
+    /// them) as one CRDT op. An empty cell with no formula becomes a delete.
+    fn publish_cell(&mut self, id: CellId) {
+        let value = self.engine.get_value(id);
+        let formula = self.engine.formula_source(id).map(str::to_string);
+        let op = if value.is_empty() && formula.is_none() {
+            self.crdt.delete_cell(id)
+        } else {
+            self.crdt.write_cell(id, value, formula)
+        };
+        self.outbox.push(op);
     }
 }
 
@@ -417,7 +439,11 @@ impl LatticeEngine {
                 Ok(id) => {
                     let s = state.sheets.get_mut(&active).unwrap();
                     match s.engine.recompute(id, &formula) {
-                        Ok(_) => Response::Ok,
+                        Ok(_) => {
+                            // Publish the formula so peers keep it live.
+                            s.publish_cell(id);
+                            Response::Ok
+                        }
                         Err(e) => Response::Error {
                             message: e.to_string(),
                         },
@@ -434,7 +460,11 @@ impl LatticeEngine {
                     Ok(ids) => {
                         let s = state.sheets.get(&active).unwrap();
                         Response::Values {
-                            values: ids.into_iter().map(|id| s.engine.get_value(id)).collect(),
+                            values: ids.iter().map(|&id| s.engine.get_value(id)).collect(),
+                            formulas: ids
+                                .iter()
+                                .map(|&id| s.engine.formula_source(id).map(str::to_string))
+                                .collect(),
                         }
                     }
                     Err(e) => Response::Error {
@@ -748,13 +778,7 @@ impl LatticeEngine {
                     let _ = p.engine.evaluate();
                     // Publish each merged cell as a CRDT op so peers receive the merge.
                     for (id, _) in &result.applied {
-                        let v = p.engine.get_value(*id);
-                        let op = if v.is_empty() {
-                            p.crdt.delete_cell(*id)
-                        } else {
-                            p.crdt.set_cell(*id, v)
-                        };
-                        p.outbox.push(op);
+                        p.publish_cell(*id);
                     }
                 }
                 // Re-base the branch on the merged parent so a later merge
@@ -908,27 +932,30 @@ fn restore_snapshot(sheet: &mut SheetState, snap: &Snapshot) {
 
     // Publish only the difference, as ordinary CRDT ops, so peers converge on
     // the restored state. Replacing the CRDT would reset its clock and emit nothing.
-    let target: HashMap<CellId, CellValue> = snap
-        .cells
-        .iter()
-        .filter(|(_, v)| !v.is_empty())
-        .cloned()
+    let mut target: std::collections::HashSet<CellId> = sheet
+        .engine
+        .iter_cells()
+        .into_iter()
+        .map(|(id, _)| id)
         .collect();
+    target.extend(sheet.engine.list_formulas().into_iter().map(|(id, _)| id));
     let stale: Vec<CellId> = sheet
         .crdt
         .iter_cells()
         .into_iter()
         .map(|(id, _)| id)
-        .filter(|id| !target.contains_key(id))
+        .chain(sheet.crdt.iter_formulas().into_iter().map(|(id, _)| id))
+        .filter(|id| !target.contains(id))
         .collect();
     for id in stale {
         let op = sheet.crdt.delete_cell(id);
         sheet.outbox.push(op);
     }
-    for (id, v) in &target {
-        if sheet.crdt.get_cell(*id) != *v {
-            let op = sheet.crdt.set_cell(*id, v.clone());
-            sheet.outbox.push(op);
+    for id in &target {
+        let value = sheet.engine.get_value(*id);
+        let formula = sheet.engine.formula_source(*id).map(str::to_string);
+        if sheet.crdt.get_cell(*id) != value || sheet.crdt.formula(*id) != formula {
+            sheet.publish_cell(*id);
         }
     }
 }
@@ -961,12 +988,17 @@ fn to_diff_cell_json(c: &tpt_lattice_evaluator::CellSnapshot) -> DiffCellJSON {
 /// branch merge (so the applied cells are reflected in the CRDT/op log).
 fn rebuild_crdt(engine: &Evaluator, actor: ActorId) -> CrdtStore {
     let mut crdt = CrdtStore::new(actor);
-    for (id, v) in engine.iter_cells() {
+    let formulas: HashMap<CellId, String> = engine.list_formulas().into_iter().collect();
+    let mut ids: std::collections::HashSet<CellId> =
+        engine.iter_cells().into_iter().map(|(id, _)| id).collect();
+    ids.extend(formulas.keys().copied());
+    for id in ids {
         let clock = crdt.clock().clone();
         crdt.apply(Op::SetCell {
             cell: id,
             addr: None,
-            value: v,
+            value: engine.get_value(id),
+            formula: formulas.get(&id).cloned(),
             clock,
             actor,
         });
@@ -1021,6 +1053,7 @@ mod wasm_tests {
         assert_eq!(v["values"][0]["Number"], 4.0);
         assert_eq!(v["values"][1], "Empty");
         assert_eq!(v["values"][2]["Number"], 4.0);
+        assert!(v["formulas"][0].is_null());
 
         let bad = engine.handle(r#"{"type":"GetCells","cells":["A1","not a cell"]}"#);
         assert!(bad.contains("\"Error\""), "bad={bad}");
@@ -1101,6 +1134,57 @@ mod wasm_tests {
         peer.handle(r#"{"type":"Evaluate"}"#);
         let seen = peer.handle(r#"{"type":"GetCell","cell":"A2"}"#);
         assert!(seen.contains("\"Number\":7"), "peer sees {seen}");
+    }
+
+    #[wasm_bindgen_test]
+    fn remote_ops_keep_local_formulas() {
+        let engine = super::LatticeEngine::new();
+        engine.handle(r#"{"type":"Init","actor":1}"#);
+        engine.handle(r#"{"type":"SetCell","cell":"A1","value":{"Number":2}}"#);
+        engine.handle(r#"{"type":"SetFormula","cell":"A2","formula":"=A1*3"}"#);
+        engine.handle(r#"{"type":"Evaluate"}"#);
+        assert!(engine.handle(r#"{"type":"GetCell","cell":"A2"}"#).contains("\"Number\":6"));
+
+        let mut other = tpt_lattice_crdt::CrdtStore::new(2);
+        let op = other.set_cell(CellId::from_a1("B1"), CellValue::Number(9.0));
+        let apply = serde_json::json!({
+            "type": "ApplyOps",
+            "ops": [serde_json::to_string(&op).unwrap()]
+        })
+        .to_string();
+        engine.handle(&apply);
+        engine.handle(r#"{"type":"Evaluate"}"#);
+        let got = engine.handle(r#"{"type":"GetCell","cell":"A2"}"#);
+        assert!(got.contains("\"Number\":6"), "formula lost after remote op: {got}");
+    }
+
+    #[wasm_bindgen_test]
+    fn formulas_sync_as_live_formulas() {
+        let author = super::LatticeEngine::new();
+        author.handle(r#"{"type":"Init","actor":1}"#);
+        author.handle(r#"{"type":"SetCell","cell":"A1","value":{"Number":2}}"#);
+        author.handle(r#"{"type":"SetFormula","cell":"A2","formula":"=A1*3"}"#);
+        author.handle(r#"{"type":"Evaluate"}"#);
+        let outbox = author.handle(r#"{"type":"TakeOutbox"}"#);
+        let parsed: serde_json::Value = serde_json::from_str(&outbox).unwrap();
+        let texts: Vec<String> = parsed["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|op| op.to_string())
+            .collect();
+
+        let peer = super::LatticeEngine::new();
+        peer.handle(r#"{"type":"Init","actor":2}"#);
+        peer.handle(&serde_json::json!({ "type": "ApplyOps", "ops": texts }).to_string());
+        peer.handle(r#"{"type":"Evaluate"}"#);
+        assert!(peer.handle(r#"{"type":"GetCell","cell":"A2"}"#).contains("\"Number\":6"));
+
+        // The formula arrived as a formula, so a later edit to its input updates it.
+        peer.handle(r#"{"type":"SetCell","cell":"A1","value":{"Number":5}}"#);
+        peer.handle(r#"{"type":"Evaluate"}"#);
+        let got = peer.handle(r#"{"type":"GetCell","cell":"A2"}"#);
+        assert!(got.contains("\"Number\":15"), "peer formula is static: {got}");
     }
 
     #[wasm_bindgen_test]
