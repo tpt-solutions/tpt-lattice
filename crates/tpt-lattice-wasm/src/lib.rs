@@ -511,29 +511,33 @@ impl LatticeEngine {
             }
             Request::InsertRow { index } => {
                 let s = state.sheets.get_mut(&active).unwrap();
-                let op = s.crdt.insert_row_at(index);
-                s.outbox.push(op);
+                for op in s.crdt.insert_row_at(index) {
+                    s.outbox.push(op);
+                }
                 s.rematerialize();
                 Response::Ok
             }
             Request::DeleteRow { index } => {
                 let s = state.sheets.get_mut(&active).unwrap();
-                let op = s.crdt.delete_row_at(index);
-                s.outbox.push(op);
+                for op in s.crdt.delete_row_at(index) {
+                    s.outbox.push(op);
+                }
                 s.rematerialize();
                 Response::Ok
             }
             Request::InsertColumn { index } => {
                 let s = state.sheets.get_mut(&active).unwrap();
-                let op = s.crdt.insert_column_at(index);
-                s.outbox.push(op);
+                for op in s.crdt.insert_column_at(index) {
+                    s.outbox.push(op);
+                }
                 s.rematerialize();
                 Response::Ok
             }
             Request::DeleteColumn { index } => {
                 let s = state.sheets.get_mut(&active).unwrap();
-                let op = s.crdt.delete_column_at(index);
-                s.outbox.push(op);
+                for op in s.crdt.delete_column_at(index) {
+                    s.outbox.push(op);
+                }
                 s.rematerialize();
                 Response::Ok
             }
@@ -719,8 +723,16 @@ impl LatticeEngine {
                         }
                     }
                     let _ = p.engine.evaluate();
-                    p.crdt = rebuild_crdt(&p.engine, p.crdt.actor());
-                    p.outbox.clear();
+                    // Publish each merged cell as a CRDT op so peers receive the merge.
+                    for (id, _) in &result.applied {
+                        let v = p.engine.get_value(*id);
+                        let op = if v.is_empty() {
+                            p.crdt.delete_cell(*id)
+                        } else {
+                            p.crdt.set_cell(*id, v)
+                        };
+                        p.outbox.push(op);
+                    }
                 }
                 // Re-base the branch on the merged parent so a later merge
                 // treats subsequent branch edits as fresh changes.
@@ -791,16 +803,14 @@ pub fn set_cells_json(engine: &LatticeEngine, cells_json: &str) -> String {
     let s = state.sheets.get_mut(&active).unwrap();
     for (cell, value) in map {
         if let Ok(id) = CellId::try_from_a1(&cell) {
-            let clock = s.crdt.clock().clone();
-            let actor = s.crdt.actor();
             s.engine.set_value(id, value.clone());
-            s.crdt.apply(Op::SetCell {
-                cell: id,
-                addr: None,
-                value,
-                clock,
-                actor,
-            });
+            // Author through the CRDT so the write ticks the clock and reaches peers.
+            let op = if value.is_empty() {
+                s.crdt.delete_cell(id)
+            } else {
+                s.crdt.set_cell(id, value)
+            };
+            s.outbox.push(op);
         }
     }
     serde_json::to_string(&Response::Ok).unwrap()
@@ -873,20 +883,31 @@ fn restore_snapshot(sheet: &mut SheetState, snap: &Snapshot) {
     // freshly built one so UDFs keep working after a restore.
     plugin::register_plugins_on(&mut sheet.engine);
 
-    let mut crdt = CrdtStore::new(sheet.crdt.actor());
-    for (id, v) in &snap.cells {
-        let clock = crdt.clock().clone();
-        let actor = crdt.actor();
-        crdt.apply(Op::SetCell {
-            cell: *id,
-            addr: None,
-            value: v.clone(),
-            clock,
-            actor,
-        });
+    // Publish only the difference, as ordinary CRDT ops, so peers converge on
+    // the restored state. Replacing the CRDT would reset its clock and emit nothing.
+    let target: HashMap<CellId, CellValue> = snap
+        .cells
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .cloned()
+        .collect();
+    let stale: Vec<CellId> = sheet
+        .crdt
+        .iter_cells()
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|id| !target.contains_key(id))
+        .collect();
+    for id in stale {
+        let op = sheet.crdt.delete_cell(id);
+        sheet.outbox.push(op);
     }
-    sheet.crdt = crdt;
-    sheet.outbox.clear();
+    for (id, v) in &target {
+        if sheet.crdt.get_cell(*id) != *v {
+            let op = sheet.crdt.set_cell(*id, v.clone());
+            sheet.outbox.push(op);
+        }
+    }
 }
 
 /// Map a [`DiffKind`] to its JSON `status` string for the diff report.
@@ -981,6 +1002,34 @@ mod wasm_tests {
         engine.handle(r#"{"type":"Evaluate"}"#);
         let resp = engine.handle(r#"{"type":"GetCell","cell":"A1"}"#);
         assert!(resp.contains("\"x\""), "applied={applied} get={resp}");
+    }
+
+    #[wasm_bindgen_test]
+    fn restore_publishes_ops_that_reach_peers() {
+        let engine = super::LatticeEngine::new();
+        engine.handle(r#"{"type":"Init","actor":1}"#);
+        engine.handle(r#"{"type":"SetCell","cell":"A1","value":{"Number":1}}"#);
+        engine.handle(r#"{"type":"Checkpoint","label":"one"}"#);
+        engine.handle(r#"{"type":"SetCell","cell":"A1","value":{"Number":2}}"#);
+        engine.handle(r#"{"type":"TakeOutbox"}"#); // discard the edits already sent
+        engine.handle(r#"{"type":"Restore","index":0}"#);
+        let outbox = engine.handle(r#"{"type":"TakeOutbox"}"#);
+        assert!(outbox.contains("SetCell"), "restore sent no ops: {outbox}");
+
+        // A peer that applies only those ops reaches the restored value.
+        let peer = super::LatticeEngine::new();
+        peer.handle(r#"{"type":"Init","actor":2}"#);
+        let ops: serde_json::Value = serde_json::from_str(&outbox).unwrap();
+        let texts: Vec<String> = ops["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|op| op.to_string())
+            .collect();
+        peer.handle(&serde_json::json!({ "type": "ApplyOps", "ops": texts }).to_string());
+        peer.handle(r#"{"type":"Evaluate"}"#);
+        let got = peer.handle(r#"{"type":"GetCell","cell":"A1"}"#);
+        assert!(got.contains("\"Number\":1"), "peer sees {got}");
     }
 
     #[wasm_bindgen_test]

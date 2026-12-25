@@ -247,6 +247,12 @@ pub struct CrdtStore {
     rows: Vec<Ulid>,
     /// Materialized column ordering (immutable ids). Virtual cols follow it.
     columns: Vec<Ulid>,
+    /// Virtual rows `0..row_virtual_base` have been materialized as real rows
+    /// (they stay in `row_inserts` even after a delete). Virtual rows at or past
+    /// the base still follow the materialized list.
+    row_virtual_base: u64,
+    /// As `row_virtual_base`, for columns.
+    col_virtual_base: u64,
     /// The merged clock seen so far.
     clock: VectorClock,
     /// Local actor id.
@@ -367,7 +373,7 @@ impl CrdtStore {
         if (row as usize) < self.rows.len() {
             self.rows[row as usize]
         } else {
-            virtual_ulid(KIND_ROW, row - self.rows.len() as u64)
+            virtual_ulid(KIND_ROW, row - self.rows.len() as u64 + self.row_virtual_base)
         }
     }
 
@@ -376,7 +382,7 @@ impl CrdtStore {
         if (col as usize) < self.columns.len() {
             self.columns[col as usize]
         } else {
-            virtual_ulid(KIND_COL, col - self.columns.len() as u64)
+            virtual_ulid(KIND_COL, col - self.columns.len() as u64 + self.col_virtual_base)
         }
     }
 
@@ -414,7 +420,13 @@ impl CrdtStore {
         if let Some(p) = self.rows.iter().position(|&x| x == ru) {
             p as u64
         } else if let Some(k) = virtual_index(&ru, KIND_ROW) {
-            self.rows.len() as u64 + k
+            // Unmaterialized virtual rows sit after the list; a materialized one
+            // that is not in the list was deleted, and its cells are pruned.
+            if k >= self.row_virtual_base {
+                self.rows.len() as u64 + (k - self.row_virtual_base)
+            } else {
+                0
+            }
         } else {
             0
         }
@@ -424,7 +436,11 @@ impl CrdtStore {
         if let Some(p) = self.columns.iter().position(|&x| x == cu) {
             p as u64
         } else if let Some(k) = virtual_index(&cu, KIND_COL) {
-            self.columns.len() as u64 + k
+            if k >= self.col_virtual_base {
+                self.columns.len() as u64 + (k - self.col_virtual_base)
+            } else {
+                0
+            }
         } else {
             0
         }
@@ -470,8 +486,15 @@ impl CrdtStore {
                 // Use the op's own causal timestamp (not local state) so that
                 // concurrent structural edits resolve identically on every peer.
                 let prec = (clock.total(), actor);
-                self.row_inserts.insert(id, (after, prec));
-                self.row_ops.insert(id, source);
+                // The same id can arrive from two replicas that both materialized
+                // it. Keep the highest precedence so the result doesn't depend on order.
+                if self.row_inserts.get(&id).map_or(true, |(_, p)| prec > *p) {
+                    self.row_inserts.insert(id, (after, prec));
+                    self.row_ops.insert(id, source);
+                }
+                if let Some(k) = virtual_index(&id, KIND_ROW) {
+                    self.row_virtual_base = self.row_virtual_base.max(k + 1);
+                }
                 self.rebuild_layout();
             }
             Op::InsertColumn {
@@ -481,8 +504,13 @@ impl CrdtStore {
                 actor,
             } => {
                 let prec = (clock.total(), actor);
-                self.col_inserts.insert(id, (after, prec));
-                self.col_ops.insert(id, source);
+                if self.col_inserts.get(&id).map_or(true, |(_, p)| prec > *p) {
+                    self.col_inserts.insert(id, (after, prec));
+                    self.col_ops.insert(id, source);
+                }
+                if let Some(k) = virtual_index(&id, KIND_COL) {
+                    self.col_virtual_base = self.col_virtual_base.max(k + 1);
+                }
                 self.rebuild_layout();
             }
             Op::DeleteRow { id, .. } => {
@@ -600,22 +628,87 @@ impl CrdtStore {
         self.col_ulid(index)
     }
 
-    /// Author an `InsertRow` op after the row at `after_index` (or at the top when
-    /// `None`) and apply it locally. Returns the resulting op.
-    pub fn insert_row_at(&mut self, after_index: Option<u64>) -> Op {
+    /// Make virtual rows `0..=k` real rows, so an edit past the materialized list
+    /// lands where the user sees it. Returns the ops to publish, in order.
+    ///
+    /// Materializing uses ordinary `InsertRow` ops with the deterministic virtual
+    /// ids. Two replicas that both materialize the same row produce the same id,
+    /// and the highest-precedence copy wins on every peer.
+    fn materialize_rows_through(&mut self, k: u64) -> Vec<Op> {
+        let first = self.row_virtual_base;
+        let mut ops = Vec::new();
+        for j in first..=k {
+            let after = if j == first {
+                // The first virtual row sits right after the last real row.
+                self.rows.last().copied()
+            } else {
+                Some(virtual_ulid(KIND_ROW, j - 1))
+            };
+            let clock = self.clock.tick(self.actor);
+            let op = Op::InsertRow {
+                id: virtual_ulid(KIND_ROW, j),
+                after,
+                clock,
+                actor: self.actor,
+            };
+            self.apply(op.clone());
+            ops.push(op);
+        }
+        ops
+    }
+
+    /// Column counterpart of [`Self::materialize_rows_through`].
+    fn materialize_cols_through(&mut self, k: u64) -> Vec<Op> {
+        let first = self.col_virtual_base;
+        let mut ops = Vec::new();
+        for j in first..=k {
+            let after = if j == first {
+                self.columns.last().copied()
+            } else {
+                Some(virtual_ulid(KIND_COL, j - 1))
+            };
+            let clock = self.clock.tick(self.actor);
+            let op = Op::InsertColumn {
+                id: virtual_ulid(KIND_COL, j),
+                after,
+                clock,
+                actor: self.actor,
+            };
+            self.apply(op.clone());
+            ops.push(op);
+        }
+        ops
+    }
+
+    /// Author an `InsertRow` after the row at `after_index` (or at the top when
+    /// `None`) and apply it locally. Returns every op to publish: materializing
+    /// any virtual rows first, then the insert.
+    pub fn insert_row_at(&mut self, after_index: Option<u64>) -> Vec<Op> {
+        let mut ops = Vec::new();
+        if let Some(i) = after_index {
+            ops.extend(self.materialize_for_index(i, KIND_ROW));
+        }
         let after = after_index.map(|i| self.row_ulid_at(i));
-        self.insert_row(after).1
+        ops.push(self.insert_row(after).1);
+        ops
     }
 
-    /// Author an `InsertColumn` op after the column at `after_index` (or at the
-    /// left edge when `None`) and apply it locally. Returns the resulting op.
-    pub fn insert_column_at(&mut self, after_index: Option<u64>) -> Op {
+    /// Author an `InsertColumn` after the column at `after_index` (or at the left
+    /// edge when `None`) and apply it locally. Returns every op to publish.
+    pub fn insert_column_at(&mut self, after_index: Option<u64>) -> Vec<Op> {
+        let mut ops = Vec::new();
+        if let Some(i) = after_index {
+            ops.extend(self.materialize_for_index(i, KIND_COL));
+        }
         let after = after_index.map(|i| self.col_ulid_at(i));
-        self.insert_column(after).1
+        ops.push(self.insert_column(after).1);
+        ops
     }
 
-    /// Author a `DeleteRow` op for the row currently at `index` and apply locally.
-    pub fn delete_row_at(&mut self, index: u64) -> Op {
+    /// Author a `DeleteRow` for the row currently at `index`. Returns every op to
+    /// publish (materialization first, if the row was still virtual).
+    pub fn delete_row_at(&mut self, index: u64) -> Vec<Op> {
+        let mut ops = self.materialize_for_index(index, KIND_ROW);
         let id = self.row_ulid_at(index);
         let clock = self.clock.tick(self.actor);
         let op = Op::DeleteRow {
@@ -624,11 +717,14 @@ impl CrdtStore {
             actor: self.actor,
         };
         self.apply(op.clone());
-        op
+        ops.push(op);
+        ops
     }
 
-    /// Author a `DeleteColumn` op for the column currently at `index` and apply locally.
-    pub fn delete_column_at(&mut self, index: u64) -> Op {
+    /// Author a `DeleteColumn` for the column currently at `index`. Returns every
+    /// op to publish.
+    pub fn delete_column_at(&mut self, index: u64) -> Vec<Op> {
+        let mut ops = self.materialize_for_index(index, KIND_COL);
         let id = self.col_ulid_at(index);
         let clock = self.clock.tick(self.actor);
         let op = Op::DeleteColumn {
@@ -637,7 +733,28 @@ impl CrdtStore {
             actor: self.actor,
         };
         self.apply(op.clone());
-        op
+        ops.push(op);
+        ops
+    }
+
+    /// Materialize every virtual row/column needed so that `index` is a real
+    /// entry. Does nothing for indices already in the list.
+    fn materialize_for_index(&mut self, index: u64, kind: u64) -> Vec<Op> {
+        if kind == KIND_ROW {
+            let len = self.rows.len() as u64;
+            if index < len {
+                return Vec::new();
+            }
+            let k = index - len + self.row_virtual_base;
+            self.materialize_rows_through(k)
+        } else {
+            let len = self.columns.len() as u64;
+            if index < len {
+                return Vec::new();
+            }
+            let k = index - len + self.col_virtual_base;
+            self.materialize_cols_through(k)
+        }
     }
 
     /// Enumerate every materialized `(CellId, CellValue)` pair, mapping each
@@ -697,12 +814,12 @@ mod tests {
         let mut pending: Vec<(usize, Op)> = Vec::new();
         for _ in 0..600 {
             let author = rnd(3) as usize;
-            let op = match rnd(9) {
+            let ops: Vec<Op> = match rnd(9) {
                 0..=3 => {
                     let cell = CellId::from_rc(rnd(4), rnd(6));
-                    replicas[author].set_cell(cell, CellValue::Number(rnd(100) as f64))
+                    vec![replicas[author].set_cell(cell, CellValue::Number(rnd(100) as f64))]
                 }
-                4 => replicas[author].delete_cell(CellId::from_rc(rnd(4), rnd(6))),
+                4 => vec![replicas[author].delete_cell(CellId::from_rc(rnd(4), rnd(6)))],
                 5 => replicas[author].insert_row_at(Some(rnd(8))),
                 6 => replicas[author].delete_row_at(rnd(8)),
                 7 => replicas[author].insert_column_at(Some(rnd(5))),
@@ -710,7 +827,9 @@ mod tests {
             };
             for other in 0..replicas.len() {
                 if other != author {
-                    pending.push((other, op.clone()));
+                    for op in &ops {
+                        pending.push((other, op.clone()));
+                    }
                 }
             }
             // Deliver a random pending op now and then, so the order is scrambled.
@@ -738,9 +857,10 @@ mod tests {
         let a = replicas[1].set_cell(CellId::from_rc(0, 0), CellValue::Number(7.0));
         replicas[0].apply(a.clone());
         fresh.apply(a);
-        let b = replicas[2].insert_row_at(None);
-        replicas[0].apply(b.clone());
-        fresh.apply(b);
+        for op in replicas[2].insert_row_at(None) {
+            replicas[0].apply(op.clone());
+            fresh.apply(op);
+        }
         let c = replicas[0].set_cell(CellId::from_rc(1, 1), CellValue::Text("x".into()));
         fresh.apply(c);
         assert_eq!(observed(&fresh), observed(&replicas[0]));
@@ -756,7 +876,9 @@ mod tests {
         let ins = a.insert_row_at(None);
         let set = b.set_cell(CellId::from_rc(0, 0), CellValue::Number(5.0));
         a.apply(set);
-        b.apply(ins);
+        for op in ins {
+            b.apply(op);
+        }
         assert_eq!(observed(&a), observed(&b));
     }
 
@@ -768,7 +890,9 @@ mod tests {
         let mut b = CrdtStore::new(2);
         let set = a.set_cell(CellId::from_rc(0, 0), CellValue::Number(9.0));
         let del = a.delete_row_at(0);
-        b.apply(del.clone());
+        for op in del.clone() {
+            b.apply(op);
+        }
         b.apply(set.clone());
         assert_eq!(observed(&a), observed(&b));
         assert!(a.iter_cells().is_empty());
@@ -901,6 +1025,34 @@ mod tests {
         assert_eq!(s.get_cell(CellId::from_a1("A1")), CellValue::Empty);
         assert_eq!(s.get_cell(CellId::from_a1("A2")), CellValue::Number(5.0));
         assert_eq!(s.get_cell(CellId::from_a1("A3")), CellValue::Number(6.0));
+    }
+
+    /// Regression: inserting a row after row 4 must place it at index 5, not at
+    /// the top of the sheet. Rows above the insert point keep their content and
+    /// content below it shifts down. A second replica that receives the
+    /// materialization ops must end up identical.
+    #[test]
+    fn insert_row_below_top_keeps_rows_above_in_place() {
+        let mut a = CrdtStore::new(1);
+        let mut b = CrdtStore::new(2);
+        for op in [
+            a.set_cell(CellId::from_rc(0, 0), CellValue::Number(1.0)),
+            a.set_cell(CellId::from_rc(0, 6), CellValue::Number(2.0)),
+        ] {
+            b.apply(op);
+        }
+
+        for op in a.insert_row_at(Some(4)) {
+            b.apply(op);
+        }
+
+        for store in [&a, &b] {
+            assert_eq!(store.get_cell(CellId::from_rc(0, 0)), CellValue::Number(1.0));
+            assert_eq!(store.get_cell(CellId::from_rc(0, 5)), CellValue::Empty);
+            assert_eq!(store.get_cell(CellId::from_rc(0, 6)), CellValue::Empty);
+            assert_eq!(store.get_cell(CellId::from_rc(0, 7)), CellValue::Number(2.0));
+        }
+        assert_eq!(observed(&a), observed(&b));
     }
 
     #[test]
