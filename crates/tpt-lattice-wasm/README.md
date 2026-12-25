@@ -16,7 +16,7 @@ The worker accepts a JSON `Request` and returns a JSON `Response`:
 { "type": "SetFormula", "cell": "B1", "formula": "=A1 * 2" }
 { "type": "GetCell",    "cell": "B1" }            -> { "type": "Value", "value": { "Number": 84 } }
 { "type": "Evaluate" }
-{ "type": "ApplyOps",   "ops": [ ... ] }          -> { "type": "OpsAccepted", "count": N }
+{ "type": "ApplyOps",   "ops": [ "<op json>", ... ] }          -> { "type": "OpsAccepted", "count": N }
 { "type": "Reset" }
 ```
 

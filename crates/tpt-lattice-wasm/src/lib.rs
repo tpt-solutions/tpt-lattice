@@ -48,8 +48,12 @@ pub enum Request {
         cell: String,
     },
     Evaluate,
+    /// Each op is a JSON string. Ops are parsed from text rather than
+    /// deserialized inside this internally tagged enum: serde buffers tagged
+    /// content, and that turns the numeric actor keys of a vector clock into
+    /// strings, which fails to parse as `u64`.
     ApplyOps {
-        ops: Vec<Op>,
+        ops: Vec<String>,
     },
     Reset,
     /// (Re)assign this replica's actor id. Each collaborative client must use a
@@ -440,11 +444,21 @@ impl LatticeEngine {
                 }
             }
             Request::ApplyOps { ops } => {
-                let s = state.sheets.get_mut(&active).unwrap();
-                s.crdt.merge_ops(ops.iter().cloned());
-                // Re-materialize CRDT values into the evaluator for display.
-                s.rematerialize();
-                Response::OpsAccepted { count: ops.len() }
+                let parsed: Result<Vec<Op>, _> =
+                    ops.iter().map(|text| serde_json::from_str::<Op>(text)).collect();
+                match parsed {
+                    Ok(parsed) => {
+                        let count = parsed.len();
+                        let s = state.sheets.get_mut(&active).unwrap();
+                        s.crdt.merge_ops(parsed);
+                        // Re-materialize CRDT values into the evaluator for display.
+                        s.rematerialize();
+                        Response::OpsAccepted { count }
+                    }
+                    Err(e) => Response::Error {
+                        message: format!("invalid op: {e}"),
+                    },
+                }
             }
             Request::Reset => {
                 let s = state.sheets.get_mut(&active).unwrap();
@@ -951,6 +965,22 @@ mod wasm_tests {
         engine.handle(r#"{"type":"Evaluate"}"#);
         let resp = engine.handle(r#"{"type":"GetCell","cell":"B1"}"#);
         assert!(resp.contains("\"Number\":42"), "expected 42, got {resp}");
+    }
+
+    #[wasm_bindgen_test]
+    fn remote_ops_are_visible_through_get_cell() {
+        // Same sequence the worker runs for a remote peer: init, apply the
+        // peer's op, evaluate, then read the cell.
+        let mut author = tpt_lattice_crdt::CrdtStore::new(1);
+        let op = author.set_cell(CellId::from_rc(0, 0), CellValue::Text("x".into()));
+        let engine = super::LatticeEngine::new();
+        engine.handle(r#"{"type":"Init","actor":2}"#);
+        let op_text = serde_json::to_string(&op).unwrap();
+        let apply = serde_json::json!({ "type": "ApplyOps", "ops": [op_text] }).to_string();
+        let applied = engine.handle(&apply);
+        engine.handle(r#"{"type":"Evaluate"}"#);
+        let resp = engine.handle(r#"{"type":"GetCell","cell":"A1"}"#);
+        assert!(resp.contains("\"x\""), "applied={applied} get={resp}");
     }
 
     #[wasm_bindgen_test]

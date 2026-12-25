@@ -63,7 +63,7 @@ export type Request =
   | { type: "SetFormula"; cell: string; formula: string }
   | { type: "GetCell"; cell: string }
   | { type: "Evaluate" }
-  | { type: "ApplyOps"; ops: Op[] }
+  | { type: "ApplyOps"; ops: string[] } // each op as a JSON string
   | { type: "Reset" }
   | { type: "Init"; actor: number }
   | { type: "DeleteCell"; cell: string }

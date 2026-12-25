@@ -428,3 +428,31 @@ with the engine worker and `tpt_lattice_wasm_bg.wasm` asset. Run `npm run dev` t
       `HUB_CAPACITY` while the snapshot is still being sent, so the client disconnects and retries,
       and may never finish. Send the snapshot in batches, or use a handshake that carries a
       sequence number.
+
+## Phase 15 — Browser sync verification (2026-12-25)
+
+> Found by driving two real browser clients against the sync server (Edge, Playwright). Unit tests
+> had missed all of these.
+
+- [x] **Remote ops never applied in the browser.** `ApplyOps` took `Vec<Op>` inside the internally
+      tagged `Request` enum. Serde buffers tagged content, which turns vector-clock actor keys into
+      strings, so every remote op failed inside the worker. The failure came back as a normal
+      response, so nothing warned. Ops are now sent as JSON strings, and `applyOps` throws on an
+      error response. Covered by the wasm test `remote_ops_are_visible_through_get_cell`.
+- [x] **Renderer hang on hover.** `colResizeHit`/`rowResizeHit` looped forever for any pointer not
+      within 4px of a gridline, which froze the page on mouse move. They now walk the edges once
+      and stop past the hit zone. Covered by `frontend/src/grid/metrics.test.ts`.
+- [x] **"engine not ready" at startup.** Requests sent before the worker booted were rejected. The
+      client now holds them until the engine signals ready.
+- [ ] **Row insert lands at the top of the sheet.** Inserting above row 6 moved the cell at row 0
+      down to row 1. `rebuild` places an insert whose `after` is a virtual (not yet materialized)
+      row at the front of the list. Virtual rows are identified by position, so the fix needs the
+      layout to materialize virtual rows before an insert. That changes how existing logs are
+      interpreted. Converges on every replica, so it's a placement bug, not a divergence.
+- [ ] **Each edit re-reads the whole visible grid.** `refreshVisible` sends one `GetCell` per
+      visible cell, about 440 per refresh. Under load each takes up to seconds. Replace it with one
+      batched request.
+- [ ] **Commit the browser sync test.** It lives in the scratch folder for now (`sync-e2e.mjs`,
+      Playwright `playwright-core` against Edge, `localhost:5173` + `127.0.0.1:8080`). It needs a
+      `devDependency` decision, and `frontend/package.json` has your uncommitted `parse5` change.
+- [ ] **No favicon.** Every page load requests `/favicon.ico` and gets a 404.

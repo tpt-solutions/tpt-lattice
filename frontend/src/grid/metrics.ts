@@ -89,28 +89,34 @@ export function rowAtCanvasY(y: number, scrollY: number, heights: number[]): num
   return rowAtContentY(y + scrollY - HEADER_H, heights);
 }
 
-/** Column index at a content-space X (distance from the left edge of column 0). */
+/** Upper bound on any scan over columns or rows (matches `visibleRange`). */
+const MAX_SCAN = 1_000_000;
+
+/**
+ * Column index at a content-space X (distance from the left edge of column 0).
+ * Returns -1 for a non-finite X or one past the last scannable column.
+ */
 export function colAtContentX(contentX: number, widths: number[]): number {
+  if (!Number.isFinite(contentX)) return -1;
   let x = contentX;
-  let c = 0;
-  for (;;) {
+  for (let c = 0; c < MAX_SCAN; c++) {
     const w = colWidth(c, widths);
     if (x < w) return c;
     x -= w;
-    c++;
   }
+  return -1;
 }
 
 /** Row index at a content-space Y (distance from the top edge of row 0). */
 export function rowAtContentY(contentY: number, heights: number[]): number {
+  if (!Number.isFinite(contentY)) return -1;
   let y = contentY;
-  let r = 0;
-  for (;;) {
+  for (let r = 0; r < MAX_SCAN; r++) {
     const h = rowHeight(r, heights);
     if (y < h) return r;
     y -= h;
-    r++;
   }
+  return -1;
 }
 
 /**
@@ -119,24 +125,27 @@ export function rowAtContentY(contentY: number, heights: number[]): number {
  */
 export function colResizeHit(x: number, scrollX: number, widths: number[]): number {
   if (x < HEADER_W) return -1;
-  let cx = x + scrollX - HEADER_W;
-  let c = 0;
-  for (;;) {
-    const w = colWidth(c, widths);
-    if (cx >= w - 4 && cx <= w + 4) return c;
-    cx -= w;
-    c++;
+  const cx = x + scrollX - HEADER_W;
+  if (!Number.isFinite(cx)) return -1;
+  // Walk the right edges outwards; stop once we're past the 4px hit zone.
+  let edge = 0;
+  for (let c = 0; c < MAX_SCAN; c++) {
+    edge += colWidth(c, widths);
+    if (edge - 4 > cx) return -1;
+    if (cx >= edge - 4 && cx <= edge + 4) return c;
   }
+  return -1;
 }
 
 export function rowResizeHit(y: number, scrollY: number, heights: number[]): number {
   if (y < HEADER_H) return -1;
-  let cy = y + scrollY - HEADER_H;
-  let r = 0;
-  for (;;) {
-    const h = rowHeight(r, heights);
-    if (cy >= h - 4 && cy <= h + 4) return r;
-    cy -= h;
-    r++;
+  const cy = y + scrollY - HEADER_H;
+  if (!Number.isFinite(cy)) return -1;
+  let edge = 0;
+  for (let r = 0; r < MAX_SCAN; r++) {
+    edge += rowHeight(r, heights);
+    if (edge - 4 > cy) return -1;
+    if (cy >= edge - 4 && cy <= edge + 4) return r;
   }
+  return -1;
 }

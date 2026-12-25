@@ -46,7 +46,9 @@ export class EngineClient {
         if (r.ok && r.response) resolve(r.response);
         else reject(new Error(r.error || "engine error"));
       });
-      this.worker.postMessage({ id, req });
+      // Hold requests until the worker has booted. Posting earlier gets
+      // "engine not ready". `then` keeps FIFO order across queued requests.
+      void this.ready.then(() => this.worker.postMessage({ id, req }));
     });
   }
 
@@ -146,8 +148,13 @@ export class EngineClient {
     return this.send({ type: "Evaluate" });
   }
 
-  applyOps(ops: Op[]) {
-    return this.send({ type: "ApplyOps", ops });
+  /**
+   * Apply remote ops to the engine. Rejects if the engine reports an error, so
+   * callers can surface a failed apply instead of silently diverging.
+   */
+  async applyOps(ops: Op[]): Promise<void> {
+    const r = await this.send({ type: "ApplyOps", ops: ops.map((op) => JSON.stringify(op)) });
+    if (r.type === "Error") throw new Error(r.message);
   }
 
   reset() {
