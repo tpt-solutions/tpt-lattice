@@ -47,6 +47,10 @@ pub enum Request {
     GetCell {
         cell: String,
     },
+    /// Read many cells in one round trip. Values come back in request order.
+    GetCells {
+        cells: Vec<String>,
+    },
     Evaluate,
     /// Each op is a JSON string. Ops are parsed from text rather than
     /// deserialized inside this internally tagged enum: serde buffers tagged
@@ -167,6 +171,10 @@ pub enum Request {
 pub enum Response {
     Value {
         value: CellValue,
+    },
+    /// Values for a `GetCells` request, in the same order as the request.
+    Values {
+        values: Vec<CellValue>,
     },
     Ok,
     Evaluated,
@@ -419,6 +427,21 @@ impl LatticeEngine {
                     message: e.to_string(),
                 },
             },
+            Request::GetCells { cells } => {
+                let parsed: Result<Vec<CellId>, _> =
+                    cells.iter().map(|c| CellId::try_from_a1(c)).collect();
+                match parsed {
+                    Ok(ids) => {
+                        let s = state.sheets.get(&active).unwrap();
+                        Response::Values {
+                            values: ids.into_iter().map(|id| s.engine.get_value(id)).collect(),
+                        }
+                    }
+                    Err(e) => Response::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
             Request::GetCell { cell } => match CellId::try_from_a1(&cell) {
                 Ok(id) => {
                     let s = state.sheets.get(&active).unwrap();
@@ -986,6 +1009,21 @@ mod wasm_tests {
         engine.handle(r#"{"type":"Evaluate"}"#);
         let resp = engine.handle(r#"{"type":"GetCell","cell":"B1"}"#);
         assert!(resp.contains("\"Number\":42"), "expected 42, got {resp}");
+    }
+
+    #[wasm_bindgen_test]
+    fn get_cells_returns_values_in_request_order() {
+        let engine = super::LatticeEngine::new();
+        engine.handle(r#"{"type":"SetCell","cell":"B2","value":{"Number":4}}"#);
+        let resp = engine.handle(r#"{"type":"GetCells","cells":["B2","A1","B2"]}"#);
+        let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["type"], "Values", "resp={resp}");
+        assert_eq!(v["values"][0]["Number"], 4.0);
+        assert_eq!(v["values"][1], "Empty");
+        assert_eq!(v["values"][2]["Number"], 4.0);
+
+        let bad = engine.handle(r#"{"type":"GetCells","cells":["A1","not a cell"]}"#);
+        assert!(bad.contains("\"Error\""), "bad={bad}");
     }
 
     #[wasm_bindgen_test]

@@ -62,6 +62,7 @@ export type Request =
   | { type: "SetCell"; cell: string; value: CellValue }
   | { type: "SetFormula"; cell: string; formula: string }
   | { type: "GetCell"; cell: string }
+  | { type: "GetCells"; cells: string[] }
   | { type: "Evaluate" }
   | { type: "ApplyOps"; ops: string[] } // each op as a JSON string
   | { type: "Reset" }
@@ -98,6 +99,7 @@ export type Request =
 // Responses returned by the engine worker, matching the Rust `Response` enum.
 export type Response =
   | { type: "Value"; value: CellValue }
+  | { type: "Values"; values: CellValue[] }
   | { type: "Ok" }
   | { type: "Evaluated" }
   | { type: "OpsAccepted"; count: number }

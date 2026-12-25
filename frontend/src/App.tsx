@@ -229,14 +229,17 @@ export function App() {
     // Frozen leading rows/columns are always on screen, so always load them.
     if (freezeCols() > 0) range.col0 = 0;
     if (freezeRows() > 0) range.row0 = 0;
-    const reads: Promise<void>[] = [];
+    const coords: [number, number][] = [];
+    const addrs: string[] = [];
     for (let r = range.row0; r <= range.row1; r++) {
       for (let c = range.col0; c <= range.col1; c++) {
-        const a1 = toA1(c, r);
-        reads.push(engine.getCell(a1).then((v) => updateCell(c, r, v)));
+        coords.push([c, r]);
+        addrs.push(toA1(c, r));
       }
     }
-    await Promise.all(reads);
+    // One round trip for the whole viewport instead of one per cell.
+    const values = await engine.getCells(addrs);
+    coords.forEach(([c, r], i) => updateCell(c, r, values[i]));
   };
 
   const evaluateAndRefresh = async () => {
