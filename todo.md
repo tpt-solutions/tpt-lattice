@@ -473,7 +473,10 @@ with the engine worker and `tpt_lattice_wasm_bg.wasm` asset. Run `npm run dev` t
       compaction, and no data is lost. Replacing this with per-connection queues would avoid the
       reconnect but lets a slow client grow server memory without bound. Decide on a cap first
       (for example, drop the connection past N queued messages instead of at the hub's lag point).
-- [ ] **Formulas do not sync as formulas.** The CRDT stores evaluated values, so a formula cell on one
-      replica arrives as a static value on another. Persist the formula text in the op.
+- [x] **Formulas did not sync as formulas.** The CRDT stored only evaluated values, and a remote op
+      rebuilt the evaluator from them, which also dropped the replica's own formulas. `SetCell` now
+      carries the formula source; peers restore it and evaluate. Covered by
+      `formula_travels_with_value_and_is_cleared_by_overwrite`, `remote_ops_keep_local_formulas`,
+      `formulas_sync_as_live_formulas`, and the e2e formula check.
 - [ ] **Branches do not sync.** `Fork` rebuilds the branch CRDT without publishing ops. Merges do
       publish, so only the merged result reaches peers.
