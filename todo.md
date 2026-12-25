@@ -459,3 +459,21 @@ with the engine worker and `tpt_lattice_wasm_bg.wasm` asset. Run `npm run dev` t
       `set_cells_json` now push CRDT ops to the outbox. Covered by
       `restore_publishes_ops_that_reach_peers` and `merge_publishes_ops_that_reach_peers`.
       `Fork` still rebuilds the branch CRDT without publishing; branches are not synced today.
+
+## Phase 16 — Follow-ups from the 2026-12-25 review
+
+- [x] **Log growth.** Logs keep every superseded write. At room load, a log of at least 10k lines
+      that is more than twice its snapshot is rewritten as the snapshot ops (temp file, sync, rename).
+      Covered by `compaction_shrinks_log_and_keeps_state`.
+- [x] **Coordinate fallback.** `TPT_LATTICE_REQUIRE_ADDR=1` rejects cell writes and deletes without a
+      stable `addr`. Off by default so older clients keep working. Turn it on once every client sends
+      addresses.
+- [ ] **Resumable snapshot delivery.** A client that falls more than 16,384 messages behind is
+      disconnected and resyncs from the snapshot on reconnect. The resync is now cheap thanks to
+      compaction, and no data is lost. Replacing this with per-connection queues would avoid the
+      reconnect but lets a slow client grow server memory without bound. Decide on a cap first
+      (for example, drop the connection past N queued messages instead of at the hub's lag point).
+- [ ] **Formulas do not sync as formulas.** The CRDT stores evaluated values, so a formula cell on one
+      replica arrives as a static value on another. Persist the formula text in the op.
+- [ ] **Branches do not sync.** `Fork` rebuilds the branch CRDT without publishing ops. Merges do
+      publish, so only the merged result reaches peers.
