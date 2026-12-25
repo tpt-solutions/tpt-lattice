@@ -627,10 +627,7 @@ mod tests {
         assert!(is_unaddressed_cell_op(&legacy));
 
         // Ops authored by the CRDT carry a stable address.
-        let addressed = CrdtStore::new(1).set_cell(
-            CellId::from_a1("A1"),
-            CellValue::Number(1.0),
-        );
+        let addressed = CrdtStore::new(1).set_cell(CellId::from_a1("A1"), CellValue::Number(1.0));
         assert!(!is_unaddressed_cell_op(&addressed));
     }
 
@@ -803,7 +800,10 @@ mod tests {
                 joiner.apply(env.op);
             }
         }
-        assert_eq!(joiner.get_cell(CellId::from_rc(0, 0)), CellValue::Number(2.0));
+        assert_eq!(
+            joiner.get_cell(CellId::from_rc(0, 0)),
+            CellValue::Number(2.0)
+        );
         assert_eq!(joiner.get_cell(CellId::from_rc(1, 0)), CellValue::Empty);
         assert_eq!(joiner.iter_cells().len(), 1);
     }
@@ -834,15 +834,24 @@ mod tests {
             next_id: Arc::new(AtomicU32::new(1)),
         };
         let msgs = snapshot_messages(&room);
-        assert!(msgs.iter().any(|m| m.contains("\"sheet\":\"Data\"")), "{msgs:?}");
+        assert!(
+            msgs.iter().any(|m| m.contains("\"sheet\":\"Data\"")),
+            "{msgs:?}"
+        );
 
         // A joiner that keeps the sheet tags ends up with both sheets' contents.
         let mut joined: HashMap<String, CrdtStore> = HashMap::new();
         for msg in &msgs {
             apply_wire(&mut joined, parse_wire(msg).unwrap());
         }
-        assert_eq!(joined["Data"].get_cell(CellId::from_rc(2, 2)), CellValue::Number(9.0));
-        assert_eq!(joined["Sheet1"].get_cell(CellId::from_rc(0, 0)), CellValue::Number(1.0));
+        assert_eq!(
+            joined["Data"].get_cell(CellId::from_rc(2, 2)),
+            CellValue::Number(9.0)
+        );
+        assert_eq!(
+            joined["Sheet1"].get_cell(CellId::from_rc(0, 0)),
+            CellValue::Number(1.0)
+        );
     }
 
     #[test]

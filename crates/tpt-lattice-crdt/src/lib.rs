@@ -388,7 +388,10 @@ impl CrdtStore {
         if (row as usize) < self.rows.len() {
             self.rows[row as usize]
         } else {
-            virtual_ulid(KIND_ROW, row - self.rows.len() as u64 + self.row_virtual_base)
+            virtual_ulid(
+                KIND_ROW,
+                row - self.rows.len() as u64 + self.row_virtual_base,
+            )
         }
     }
 
@@ -397,7 +400,10 @@ impl CrdtStore {
         if (col as usize) < self.columns.len() {
             self.columns[col as usize]
         } else {
-            virtual_ulid(KIND_COL, col - self.columns.len() as u64 + self.col_virtual_base)
+            virtual_ulid(
+                KIND_COL,
+                col - self.columns.len() as u64 + self.col_virtual_base,
+            )
         }
     }
 
@@ -965,7 +971,11 @@ mod tests {
         assert_eq!(b.formula(cell), None);
 
         // A snapshot carries the formula to a late joiner.
-        a.write_cell(CellId::from_rc(1, 1), CellValue::Number(2.0), Some("=1+1".into()));
+        a.write_cell(
+            CellId::from_rc(1, 1),
+            CellValue::Number(2.0),
+            Some("=1+1".into()),
+        );
         let mut late = CrdtStore::new(3);
         for op in a.snapshot_ops() {
             late.apply(op);
@@ -1127,10 +1137,16 @@ mod tests {
         }
 
         for store in [&a, &b] {
-            assert_eq!(store.get_cell(CellId::from_rc(0, 0)), CellValue::Number(1.0));
+            assert_eq!(
+                store.get_cell(CellId::from_rc(0, 0)),
+                CellValue::Number(1.0)
+            );
             assert_eq!(store.get_cell(CellId::from_rc(0, 5)), CellValue::Empty);
             assert_eq!(store.get_cell(CellId::from_rc(0, 6)), CellValue::Empty);
-            assert_eq!(store.get_cell(CellId::from_rc(0, 7)), CellValue::Number(2.0));
+            assert_eq!(
+                store.get_cell(CellId::from_rc(0, 7)),
+                CellValue::Number(2.0)
+            );
         }
         assert_eq!(observed(&a), observed(&b));
     }

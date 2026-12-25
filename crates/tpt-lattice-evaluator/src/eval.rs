@@ -14,9 +14,7 @@ fn resolve_ref(c: &CellRef, grid: &dyn GridState) -> CellValue {
     match &c.sheet {
         Some(sheet) => match grid.get_sheet_cell(sheet, c.id) {
             Some(v) => v,
-            None => CellValue::Error(LatticeError::ref_error(format!(
-                "no such sheet '{sheet}'"
-            ))),
+            None => CellValue::Error(LatticeError::ref_error(format!("no such sheet '{sheet}'"))),
         },
         None => grid.get_cell(c.id),
     }
