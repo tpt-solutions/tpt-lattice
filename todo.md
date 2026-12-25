@@ -2,7 +2,7 @@
 
 > **Stack:** Rust workspace · WebAssembly · SolidJS · CRDTs · Canvas/WebGL
 > **License:** MIT OR Apache-2.0
-> **Status (2026-08-12):** The Rust workspace compiles, all non-wasm crates pass `cargo test`, the wasm
+> **Status (2026-12-25):** Latest work is Phases 14–15 at the end of this file. Earlier status, as of 2026-08-12: The Rust workspace compiles, all non-wasm crates pass `cargo test`, the wasm
 > crate builds to `wasm32-unknown-unknown` and evaluates end-to-end (`B1 == 42`), CI is in place, the
 > `tpt-lattice-import-xlsx` crate has real-fixture tests, the **Phase 4 SolidJS + Canvas frontend
 > builds and bundles** (`npm run build` → `dist/` with the engine worker + wasm asset), the **Phase 3
@@ -444,15 +444,18 @@ with the engine worker and `tpt_lattice_wasm_bg.wasm` asset. Run `npm run dev` t
       and stop past the hit zone. Covered by `frontend/src/grid/metrics.test.ts`.
 - [x] **"engine not ready" at startup.** Requests sent before the worker booted were rejected. The
       client now holds them until the engine signals ready.
-- [ ] **Row insert lands at the top of the sheet.** Inserting above row 6 moved the cell at row 0
-      down to row 1. `rebuild` places an insert whose `after` is a virtual (not yet materialized)
-      row at the front of the list. Virtual rows are identified by position, so the fix needs the
-      layout to materialize virtual rows before an insert. That changes how existing logs are
-      interpreted. Converges on every replica, so it's a placement bug, not a divergence.
-- [ ] **Each edit re-reads the whole visible grid.** `refreshVisible` sends one `GetCell` per
-      visible cell, about 440 per refresh. Under load each takes up to seconds. Replace it with one
-      batched request.
-- [ ] **Commit the browser sync test.** It lives in the scratch folder for now (`sync-e2e.mjs`,
-      Playwright `playwright-core` against Edge, `localhost:5173` + `127.0.0.1:8080`). It needs a
-      `devDependency` decision, and `frontend/package.json` has your uncommitted `parse5` change.
-- [ ] **No favicon.** Every page load requests `/favicon.ico` and gets a 404.
+- [x] **Row insert lands at the top of the sheet.** Inserting above row 6 moved the cell at row 0
+      down to row 1. Virtual rows past the materialized prefix sorted to the top. Insert and delete
+      now first materialize the virtual prefix up to the target index as ordinary `InsertRow` /
+      `InsertColumn` ops, so every replica agrees on the position. Covered by
+      `insert_row_below_top_keeps_rows_above_in_place`. Old logs render the same except for the
+      mis-placed inserts they already recorded.
+- [x] **Each edit re-reads the whole visible grid.** `refreshVisible` now sends one `GetCells`
+      request for the viewport. Covered by `get_cells_returns_values_in_request_order`.
+- [x] **Commit the browser sync test.** It lives in `e2e/` as its own package, so the frontend
+      dependencies are unchanged. See `e2e/README.md`.
+- [x] **No favicon.** `frontend/index.html` declares an inline SVG icon.
+- [x] **Mirror writes that never published ops.** Wasm restore, merge, structural edits, and
+      `set_cells_json` now push CRDT ops to the outbox. Covered by
+      `restore_publishes_ops_that_reach_peers` and `merge_publishes_ops_that_reach_peers`.
+      `Fork` still rebuilds the branch CRDT without publishing; branches are not synced today.
