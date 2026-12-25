@@ -1,5 +1,5 @@
 import type { EngineClient } from "../engine/engineClient";
-import type { Op } from "../types";
+import type { Op, SheetDrop, SheetOp, WireMsg } from "../types";
 import { OpLog } from "./opQueue";
 
 export interface SyncClientOptions {
@@ -7,7 +7,9 @@ export interface SyncClientOptions {
   url: string;
   engine: EngineClient;
   /** Called after a *remote* op is applied, so the UI can refresh. */
-  onRemoteOp?: (op: Op) => void;
+  onRemoteOp?: (msg: SheetOp) => void;
+  /** Called after a remote peer removes a sheet, so the tab list can refresh. */
+  onRemoteSheets?: () => void;
   /** Called when a remote peer moves its cursor: `(actor, cell)`. */
   onRemoteCursor?: (actor: number, cell: string) => void;
   /** Replica actor id. If omitted, a random one is generated. */
@@ -36,7 +38,7 @@ export class SyncClient {
   readonly actor: number;
   private ws: WebSocket | null = null;
   private readonly log = new OpLog();
-  private pending: Op[] = [];
+  private pending: WireMsg[] = [];
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private closed = false;
   /** Presence id assigned by the server on connect (falls back to `actor`). */
@@ -73,14 +75,14 @@ export class SyncClient {
 
   /** Replay the persisted local op log (and any unsent ops) to the server. */
   private async replay() {
-    const ops = await this.log.all();
-    for (const op of ops) this.rawSend(op);
-    // Snapshot pending before draining: `rawSend` may re-queue an op (e.g. if the
+    const msgs = await this.log.all();
+    for (const msg of msgs) this.rawSend(msg);
+    // Snapshot pending before draining: `rawSend` may re-queue a message (e.g. if the
     // socket is not yet OPEN), and iterating the live array while it mutates would
     // otherwise loop forever.
     const pending = this.pending;
     this.pending = [];
-    for (const op of pending) this.rawSend(op);
+    for (const msg of pending) this.rawSend(msg);
   }
 
   private rawSend(msg: unknown) {
@@ -91,19 +93,19 @@ export class SyncClient {
       if (typeof msg === "object" && msg !== null && "type" in msg && (msg as any).type === "cursor") {
         return;
       }
-      this.pending.push(msg as Op);
+      this.pending.push(msg as WireMsg);
     }
   }
 
   /**
-   * Call after a local edit. Drains the engine's outbox, persists each op, and
-   * broadcasts it. Safe to call whether or not the socket is connected.
+   * Call after a local edit. Drains the engine's outbox, persists each message,
+   * and broadcasts it. Safe to call whether or not the socket is connected.
    */
   async publishLocal() {
-    const ops = await this.opts.engine.takeOutbox();
-    for (const op of ops) {
-      await this.log.add(op);
-      this.rawSend(op);
+    const msgs = await this.opts.engine.takeOutbox();
+    for (const msg of msgs) {
+      await this.log.add(msg);
+      this.rawSend(msg);
     }
   }
 
@@ -125,7 +127,15 @@ export class SyncClient {
     } catch {
       return;
     }
-    const m = msg as { type?: string; actor?: number; cell?: string; id?: number };
+    const m = msg as {
+      type?: string;
+      actor?: number;
+      cell?: string;
+      id?: number;
+      sheet?: string;
+      drop?: boolean;
+      op?: unknown;
+    };
     if (m && m.type === "welcome" && typeof m.id === "number") {
       this.presenceId = m.id;
       return;
@@ -137,15 +147,31 @@ export class SyncClient {
       }
       return;
     }
-    const op = msg as Op;
+    // A sheet removal. Our own echo was applied when we made it, and a sheet
+    // recreated since must not be removed by its predecessor's echo.
+    if (m && m.drop === true && typeof m.sheet === "string") {
+      const drop = msg as SheetDrop;
+      if (drop.actor === this.actor) return;
+      void this.opts.engine
+        .applyOps([drop])
+        .catch((err) => console.warn("failed to apply sheet removal", err));
+      this.opts.onRemoteSheets?.();
+      return;
+    }
+    // A sheet-tagged op. A bare op comes from a client that predates multi-sheet
+    // sync and belongs to Sheet1.
+    const env: SheetOp =
+      m && typeof m.sheet === "string" && m.op !== undefined
+        ? (msg as SheetOp)
+        : { sheet: "Sheet1", op: msg as Op };
     // Ignore our own ops echoed back by the server — they are already applied.
-    if (opActor(op) === this.actor) return;
+    if (opActor(env.op) === this.actor) return;
     // A malformed remote op must not produce an unhandled promise rejection on
     // every connected client; swallow and log it instead.
     void this.opts.engine
-      .applyOps([op])
+      .applyOps([env])
       .catch((err) => console.warn("failed to apply remote op", err));
-    this.opts.onRemoteOp?.(op);
+    this.opts.onRemoteOp?.(env);
   }
 
   close() {

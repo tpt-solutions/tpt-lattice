@@ -76,6 +76,94 @@ pub type Hub = Arc<broadcast::Sender<String>>;
 /// ops behind is disconnected and resyncs from a fresh snapshot on reconnect.
 const HUB_CAPACITY: usize = 16_384;
 
+/// Sheet that bare (pre-multi-sheet) ops belong to.
+const DEFAULT_SHEET: &str = "Sheet1";
+
+/// Most sheets one room may hold; an op that would create more is dropped.
+const MAX_SHEETS_PER_ROOM: usize = 256;
+
+/// One op tagged with the sheet it belongs to. This is the wire format and the
+/// log format; the wasm crate's `SheetOp` is the matching client side.
+#[derive(Serialize, Deserialize)]
+struct SheetOp {
+    sheet: String,
+    op: Op,
+}
+
+/// A sheet removal, as sent by the client that removed it. Peers remove the
+/// sheet; the server drops its state for it.
+#[derive(Deserialize)]
+struct DropSheet {
+    sheet: String,
+    drop: bool,
+}
+
+/// One wire message: an op for a sheet, or the removal of a sheet.
+enum WireMsg {
+    Op(SheetOp),
+    Drop { sheet: String },
+}
+
+fn valid_sheet_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 128
+}
+
+/// Parse a wire message. A bare `Op` from a client that predates multi-sheet
+/// sync is accepted and attributed to [`DEFAULT_SHEET`].
+fn parse_wire(text: &str) -> Option<WireMsg> {
+    if let Ok(env) = serde_json::from_str::<SheetOp>(text) {
+        return valid_sheet_name(&env.sheet).then_some(WireMsg::Op(env));
+    }
+    if let Ok(d) = serde_json::from_str::<DropSheet>(text) {
+        return (d.drop && valid_sheet_name(&d.sheet)).then_some(WireMsg::Drop { sheet: d.sheet });
+    }
+    serde_json::from_str::<Op>(text).ok().map(|op| {
+        WireMsg::Op(SheetOp {
+            sheet: DEFAULT_SHEET.to_string(),
+            op,
+        })
+    })
+}
+
+/// Fold a message into the room's sheets. An op creates its sheet if needed;
+/// returns false, applying nothing, when that would exceed [`MAX_SHEETS_PER_ROOM`].
+fn apply_wire(stores: &mut HashMap<String, CrdtStore>, msg: WireMsg) -> bool {
+    match msg {
+        WireMsg::Drop { sheet } => {
+            stores.remove(&sheet);
+            true
+        }
+        WireMsg::Op(env) => {
+            if !stores.contains_key(&env.sheet) && stores.len() >= MAX_SHEETS_PER_ROOM {
+                return false;
+            }
+            stores
+                .entry(env.sheet)
+                .or_insert_with(|| CrdtStore::new(SERVER_ACTOR))
+                .apply(env.op);
+            true
+        }
+    }
+}
+
+/// Every sheet's snapshot ops as wire messages, sheets in name order.
+fn snapshot_lines(stores: &HashMap<String, CrdtStore>) -> Vec<String> {
+    let mut entries: Vec<(&String, &CrdtStore)> = stores.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let mut lines = Vec::new();
+    for (name, store) in entries {
+        for op in store.snapshot_ops() {
+            if let Ok(line) = serde_json::to_string(&SheetOp {
+                sheet: name.clone(),
+                op,
+            }) {
+                lines.push(line);
+            }
+        }
+    }
+    lines
+}
+
 /// Actor id the server's own store uses. It never authors ops, so this only
 /// labels the snapshot clock carrier.
 const SERVER_ACTOR: u64 = 0;
@@ -88,10 +176,10 @@ pub struct Room {
     pub name: String,
     /// Live broadcast hub for this document.
     pub hub: Hub,
-    /// The room's materialized CRDT state. New connections receive a snapshot
-    /// of it (see [`CrdtStore::snapshot_ops`]), so replay cost is bounded by
-    /// document state, not by how many edits were ever made.
-    pub store: Arc<Mutex<CrdtStore>>,
+    /// Each sheet's materialized CRDT state, keyed by sheet name. New connections
+    /// receive a snapshot of every sheet (see [`CrdtStore::snapshot_ops`]), so
+    /// replay cost is bounded by document state, not by how many edits were made.
+    pub stores: Arc<Mutex<HashMap<String, CrdtStore>>>,
     /// Monotonic counter for assigning each connection a presence id.
     pub next_id: Arc<AtomicU32>,
 }
@@ -270,11 +358,11 @@ const COMPACT_MIN_LINES: usize = 10_000;
 /// Returns true if the log was rewritten.
 fn compact_log_if_needed(
     path: &Path,
-    store: &CrdtStore,
+    stores: &HashMap<String, CrdtStore>,
     line_count: usize,
     min_lines: usize,
 ) -> std::io::Result<bool> {
-    let snapshot = store.snapshot_ops();
+    let snapshot = snapshot_lines(stores);
     if line_count < min_lines || line_count <= 2 * snapshot.len() {
         return Ok(false);
     }
@@ -282,9 +370,7 @@ fn compact_log_if_needed(
     {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)?;
-        for op in &snapshot {
-            let line = serde_json::to_string(op)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        for line in &snapshot {
             f.write_all(line.as_bytes())?;
             f.write_all(b"\n")?;
         }
@@ -311,25 +397,25 @@ fn load_or_create_room(state: &AppState, name: &str) -> Room {
         return existing;
     }
     let (tx, _rx) = broadcast::channel::<String>(HUB_CAPACITY);
-    let mut store = CrdtStore::new(SERVER_ACTOR);
+    let mut stores: HashMap<String, CrdtStore> = HashMap::new();
     if let Some(path) = room_log_path(&state.config, name) {
         let lines = read_log(&path);
         for line in &lines {
             // Invalid lines were never stored, but skip them defensively.
-            if let Ok(op) = serde_json::from_str::<Op>(line) {
-                store.apply(op);
+            if let Some(msg) = parse_wire(line) {
+                apply_wire(&mut stores, msg);
             }
         }
         // Compact before any append: this runs under the rooms lock, so no
         // writer can be racing the rewrite. A failed compaction keeps the log.
-        if let Err(e) = compact_log_if_needed(&path, &store, lines.len(), COMPACT_MIN_LINES) {
+        if let Err(e) = compact_log_if_needed(&path, &stores, lines.len(), COMPACT_MIN_LINES) {
             eprintln!("log compaction failed for room {name}: {e}");
         }
     }
     let room = Room {
         name: name.to_string(),
         hub: Arc::new(tx),
-        store: Arc::new(Mutex::new(store)),
+        stores: Arc::new(Mutex::new(stores)),
         next_id: Arc::new(AtomicU32::new(1)),
     };
     rooms.insert(name.to_string(), room.clone());
@@ -339,11 +425,7 @@ fn load_or_create_room(state: &AppState, name: &str) -> Room {
 /// The messages a new connection receives to reach the room's current state:
 /// the snapshot ops, serialized one per message.
 fn snapshot_messages(room: &Room) -> Vec<String> {
-    lock(&room.store)
-        .snapshot_ops()
-        .iter()
-        .filter_map(|op| serde_json::to_string(op).ok())
-        .collect()
+    snapshot_lines(&lock(&room.stores))
 }
 
 async fn ws_handler(
@@ -418,7 +500,7 @@ async fn handle_socket(socket: WebSocket, room: Room, state: AppState) {
     let cfg = state.config.clone();
     let room_log = room_log_path(&state.config, &room.name);
     let hub2 = room.hub.clone();
-    let store2 = room.store.clone();
+    let stores2 = room.stores.clone();
     let mut recv_task = tokio::spawn(async move {
         let mut rate_count: u32 = 0;
         let mut rate_window = Instant::now();
@@ -454,18 +536,26 @@ async fn handle_socket(socket: WebSocket, room: Room, state: AppState) {
                 continue;
             }
 
-            // Validate it deserializes as a real Op; drop garbage payloads so
-            // they are never stored or rebroadcast.
-            let Ok(op) = serde_json::from_str::<Op>(&text) else {
+            // Validate it is a real op (bare or sheet-tagged); drop garbage so it
+            // is never stored or rebroadcast.
+            let Some(msg) = parse_wire(&text) else {
                 continue;
             };
-            if cfg.require_cell_addr && is_unaddressed_cell_op(&op) {
-                continue;
+            if let WireMsg::Op(env) = &msg {
+                if cfg.require_cell_addr && is_unaddressed_cell_op(&env.op) {
+                    continue;
+                }
             }
 
-            // Fold the op into the room's state, then persist it (when a data
+            // Fold the op into its sheet's state, then persist it (when a data
             // dir is set) so a restart can rebuild that state.
-            lock(&store2).apply(op);
+            let accepted = {
+                let mut stores = lock(&stores2);
+                apply_wire(&mut stores, msg)
+            };
+            if !accepted {
+                continue;
+            }
             if let Some(path) = &room_log {
                 append_history(path, &text);
             }
@@ -589,7 +679,7 @@ mod tests {
         // The room's state was rebuilt from the log: the three identical
         // writes collapse to one cell.
         let room = load_or_create_room(&state, "doc");
-        assert_eq!(lock(&room.store).iter_cells().len(), 1);
+        assert_eq!(lock(&room.stores)["Sheet1"].iter_cells().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -612,22 +702,25 @@ mod tests {
         let lines = read_log(&path);
         assert_eq!(lines.len(), 30);
 
-        let mut store = CrdtStore::new(SERVER_ACTOR);
+        let mut stores: HashMap<String, CrdtStore> = HashMap::new();
         for line in &lines {
-            store.apply(serde_json::from_str::<Op>(line).unwrap());
+            apply_wire(&mut stores, parse_wire(line).unwrap());
         }
-        assert!(compact_log_if_needed(&path, &store, lines.len(), 10).unwrap());
+        assert!(compact_log_if_needed(&path, &stores, lines.len(), 10).unwrap());
 
         // Far fewer lines now, and a fresh load reproduces the same state.
         let compacted = read_log(&path);
         assert!(compacted.len() < 30, "still {} lines", compacted.len());
-        let mut reloaded = CrdtStore::new(SERVER_ACTOR);
+        let mut reloaded: HashMap<String, CrdtStore> = HashMap::new();
         for line in &compacted {
-            reloaded.apply(serde_json::from_str::<Op>(line).unwrap());
+            apply_wire(&mut reloaded, parse_wire(line).unwrap());
         }
-        assert_eq!(reloaded.iter_cells(), store.iter_cells());
         assert_eq!(
-            reloaded.get_cell(CellId::from_a1("A1")),
+            reloaded["Sheet1"].iter_cells(),
+            stores["Sheet1"].iter_cells()
+        );
+        assert_eq!(
+            reloaded["Sheet1"].get_cell(CellId::from_a1("A1")),
             CellValue::Number(29.0)
         );
         assert!(!path.with_extension("log.tmp").exists());
@@ -648,8 +741,8 @@ mod tests {
             append_history(&path, &payload);
         }
         let before = std::fs::read(&path).unwrap();
-        let store = CrdtStore::new(SERVER_ACTOR);
-        assert!(!compact_log_if_needed(&path, &store, 3, 10).unwrap());
+        let stores: HashMap<String, CrdtStore> = HashMap::new();
+        assert!(!compact_log_if_needed(&path, &stores, 3, 10).unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -659,7 +752,7 @@ mod tests {
         let room = Room {
             name: "doc".into(),
             hub: Arc::new(broadcast::channel::<String>(16).0),
-            store: Arc::new(Mutex::new(CrdtStore::new(SERVER_ACTOR))),
+            stores: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU32::new(1)),
         };
         // Edits from two authors, including an overwrite and a delete.
@@ -672,19 +765,106 @@ mod tests {
             alice.delete_cell(CellId::from_rc(1, 0)),
         ];
         {
-            let mut store = lock(&room.store);
+            let mut stores = lock(&room.stores);
             for op in &ops {
-                store.apply(op.clone());
+                apply_wire(&mut stores, op_msg("Sheet1", op.clone()));
             }
         }
         // A late joiner applies only what the server sends it.
         let mut joiner = CrdtStore::new(3);
         for msg in snapshot_messages(&room) {
-            joiner.apply(serde_json::from_str::<Op>(&msg).unwrap());
+            if let Some(WireMsg::Op(env)) = parse_wire(&msg) {
+                joiner.apply(env.op);
+            }
         }
         assert_eq!(joiner.get_cell(CellId::from_rc(0, 0)), CellValue::Number(2.0));
         assert_eq!(joiner.get_cell(CellId::from_rc(1, 0)), CellValue::Empty);
         assert_eq!(joiner.iter_cells().len(), 1);
+    }
+
+    #[test]
+    fn snapshot_carries_every_sheet_under_its_name() {
+        let mut stores: HashMap<String, CrdtStore> = HashMap::new();
+        let mut alice = CrdtStore::new(1);
+        let mut bob = CrdtStore::new(2);
+        apply_wire(
+            &mut stores,
+            op_msg(
+                "Sheet1",
+                alice.set_cell(CellId::from_rc(0, 0), CellValue::Number(1.0)),
+            ),
+        );
+        apply_wire(
+            &mut stores,
+            op_msg(
+                "Data",
+                bob.set_cell(CellId::from_rc(2, 2), CellValue::Number(9.0)),
+            ),
+        );
+        let room = Room {
+            name: "doc".into(),
+            hub: Arc::new(broadcast::channel::<String>(16).0),
+            stores: Arc::new(Mutex::new(stores)),
+            next_id: Arc::new(AtomicU32::new(1)),
+        };
+        let msgs = snapshot_messages(&room);
+        assert!(msgs.iter().any(|m| m.contains("\"sheet\":\"Data\"")), "{msgs:?}");
+
+        // A joiner that keeps the sheet tags ends up with both sheets' contents.
+        let mut joined: HashMap<String, CrdtStore> = HashMap::new();
+        for msg in &msgs {
+            apply_wire(&mut joined, parse_wire(msg).unwrap());
+        }
+        assert_eq!(joined["Data"].get_cell(CellId::from_rc(2, 2)), CellValue::Number(9.0));
+        assert_eq!(joined["Sheet1"].get_cell(CellId::from_rc(0, 0)), CellValue::Number(1.0));
+    }
+
+    #[test]
+    fn bare_ops_belong_to_sheet1_and_bad_names_are_rejected() {
+        let bare = serde_json::to_string(&test_op()).unwrap();
+        assert_eq!(sheet_of(&parse_wire(&bare).unwrap()), "Sheet1");
+
+        let tagged = format!("{{\"sheet\":\"Data\",\"op\":{bare}}}");
+        assert_eq!(sheet_of(&parse_wire(&tagged).unwrap()), "Data");
+
+        let empty = format!("{{\"sheet\":\"\",\"op\":{bare}}}");
+        assert!(parse_wire(&empty).is_none());
+        assert!(parse_wire("{\"hello\":\"world\"}").is_none());
+    }
+
+    #[test]
+    fn drop_removes_a_sheet_and_survives_replay() {
+        let mut stores: HashMap<String, CrdtStore> = HashMap::new();
+        apply_wire(&mut stores, op_msg("Data", test_op()));
+        assert!(stores.contains_key("Data"));
+        let drop = parse_wire(r#"{"sheet":"Data","drop":true,"actor":1}"#).unwrap();
+        assert!(matches!(drop, WireMsg::Drop { ref sheet } if sheet == "Data"));
+        apply_wire(&mut stores, drop);
+        assert!(!stores.contains_key("Data"));
+    }
+
+    fn op_msg(sheet: &str, op: Op) -> WireMsg {
+        WireMsg::Op(SheetOp {
+            sheet: sheet.to_string(),
+            op,
+        })
+    }
+
+    fn sheet_of(msg: &WireMsg) -> &str {
+        match msg {
+            WireMsg::Op(env) => &env.sheet,
+            WireMsg::Drop { sheet } => sheet,
+        }
+    }
+
+    #[test]
+    fn sheet_count_is_capped_per_room() {
+        let mut stores: HashMap<String, CrdtStore> = HashMap::new();
+        for i in 0..MAX_SHEETS_PER_ROOM {
+            assert!(apply_wire(&mut stores, op_msg(&format!("s{i}"), test_op())));
+        }
+        assert!(!apply_wire(&mut stores, op_msg("one-too-many", test_op())));
+        assert_eq!(stores.len(), MAX_SHEETS_PER_ROOM);
     }
 
     #[test]

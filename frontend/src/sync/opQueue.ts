@@ -1,4 +1,4 @@
-import type { Op } from "../types";
+import type { WireMsg } from "../types";
 
 const DB_NAME = "tpt-lattice-sync";
 const STORE = "ops";
@@ -9,6 +9,9 @@ const VERSION = 1;
  * survive page reloads and can be replayed on reconnect. Only ops this replica
  * authored are stored here; remote ops are applied but never enqueued (that would
  * create broadcast loops).
+ *
+ * Entries written before multi-sheet sync are bare ops. They belong to `Sheet1`,
+ * and the server still accepts them, so they replay unchanged.
  */
 export class OpLog {
   private dbPromise: Promise<IDBDatabase> | null = null;
@@ -34,12 +37,12 @@ export class OpLog {
   }
 
   /** Append an op to the persistent log. */
-  async add(op: Op): Promise<void> {
+  async add(msg: WireMsg): Promise<void> {
     const db = await this.open();
     return new Promise((resolve, reject) => {
       const store = this.tx(db, "readwrite");
       // Strip any prior `seq` so auto-increment assigns a fresh key.
-      const { seq: _seq, ...rest } = op as Op & { seq?: number };
+      const { seq: _seq, ...rest } = msg as WireMsg & { seq?: number };
       store.add(rest);
       store.transaction.oncomplete = () => resolve();
       store.transaction.onerror = () => reject(store.transaction.error);
@@ -47,12 +50,12 @@ export class OpLog {
   }
 
   /** All locally-authored ops, in insertion order. */
-  async all(): Promise<Op[]> {
+  async all(): Promise<WireMsg[]> {
     const db = await this.open();
     return new Promise((resolve, reject) => {
       const store = this.tx(db, "readonly");
       const req = store.getAll();
-      req.onsuccess = () => resolve((req.result as Op[]) ?? []);
+      req.onsuccess = () => resolve((req.result as WireMsg[]) ?? []);
       req.onerror = () => reject(req.error);
     });
   }

@@ -6,7 +6,21 @@ use tpt_lattice_core::{
     format_serial_date, serial_from_ymd, ymd_from_serial, CellId, CellValue, GridState,
     LatticeError,
 };
-use tpt_lattice_parser::ast::{BinaryOp, CastKind, Expr, Literal, MatchPattern, UnaryOp};
+use tpt_lattice_parser::ast::{BinaryOp, CastKind, CellRef, Expr, Literal, MatchPattern, UnaryOp};
+
+/// The value a reference points at: this sheet's cell, or a cell of the named
+/// sheet read through the grid's sheet views.
+fn resolve_ref(c: &CellRef, grid: &dyn GridState) -> CellValue {
+    match &c.sheet {
+        Some(sheet) => match grid.get_sheet_cell(sheet, c.id) {
+            Some(v) => v,
+            None => CellValue::Error(LatticeError::ref_error(format!(
+                "no such sheet '{sheet}'"
+            ))),
+        },
+        None => grid.get_cell(c.id),
+    }
+}
 
 /// Evaluate a formula expression against `grid`, resolving `MATCH` bindings via
 /// `env`. Reads of other cells go through `grid` (so the evaluator is agnostic
@@ -23,18 +37,7 @@ pub fn eval_expr(
             Literal::Boolean(b) => CellValue::Boolean(*b),
             Literal::Error(e) => CellValue::Error(e.clone()),
         },
-        Expr::CellRef(c) => {
-            if let Some(sheet) = &c.sheet {
-                match grid.get_sheet_cell(sheet, c.id) {
-                    Some(v) => v.sanitize(),
-                    None => CellValue::Error(LatticeError::ref_error(format!(
-                        "no such sheet '{sheet}'"
-                    ))),
-                }
-            } else {
-                grid.get_cell(c.id).sanitize()
-            }
-        }
+        Expr::CellRef(c) => resolve_ref(c, grid).sanitize(),
         Expr::Name(n) => match env.get(n) {
             Some(v) => v.clone(),
             None => match grid.get_named(n) {
@@ -447,7 +450,7 @@ fn collect_numbers(
                     }
                 }
             }
-            Expr::CellRef(c) => match grid.get_cell(c.id) {
+            Expr::CellRef(c) => match resolve_ref(c, grid) {
                 CellValue::Number(n) => out.push(n),
                 CellValue::Empty => {}
                 CellValue::Error(e) => return Err(e),

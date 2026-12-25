@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { EngineClient } from "../engine/engineClient";
-import type { Op } from "../types";
+import type { Op, WireMsg } from "../types";
 import { OpLog } from "./opQueue";
 import { SyncClient } from "./SyncClient";
 
@@ -64,18 +64,18 @@ const hub = new Hub();
 class FakeEngine {
   actor = 0;
   applied: Op[] = [];
-  outbox: Op[] = [];
+  outbox: WireMsg[] = [];
   init(actor: number) {
     this.actor = actor;
     this.outbox = [];
   }
-  takeOutbox(): Op[] {
+  takeOutbox(): WireMsg[] {
     const o = this.outbox;
     this.outbox = [];
     return o;
   }
-  async applyOps(ops: Op[]) {
-    for (const op of ops) this.applied.push(op);
+  async applyOps(msgs: WireMsg[]) {
+    for (const msg of msgs) if ("op" in msg) this.applied.push(msg.op);
   }
   // Simulate a local edit (what the UI would trigger through the real engine).
   localSet(cell: number, value: number, clock: Record<number, number>) {
@@ -83,7 +83,7 @@ class FakeEngine {
       SetCell: { cell, value: { Number: value }, clock, actor: this.actor },
     } as unknown as Op;
     this.applied.push(op);
-    this.outbox.push(op);
+    this.outbox.push({ sheet: "Sheet1", op });
     return op;
   }
 }
@@ -147,7 +147,7 @@ describe("SyncClient", () => {
     const op = {
       SetCell: { cell: 3, value: { Number: 5 }, clock: { 1: 1 }, actor: 1 },
     } as unknown as Op;
-    await log.add(op);
+    await log.add({ sheet: "Sheet1", op });
 
     // New OpLog instance (simulating a page reload) sees the same persisted op.
     const reloaded = new OpLog();

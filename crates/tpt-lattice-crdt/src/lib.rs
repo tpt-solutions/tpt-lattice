@@ -621,6 +621,13 @@ impl CrdtStore {
         ops
     }
 
+    /// Advance this store's clock to at least `clock`, without changing any cell.
+    /// A store recreated under a name that was deleted uses this so its new
+    /// writes still outrank the deletes that were made under that name.
+    pub fn seed_clock(&mut self, clock: &VectorClock) {
+        self.clock.merge(clock);
+    }
+
     /// Merge another peer's op log into this store. Because application is
     /// order-independent (deterministic LWW), we simply apply every op.
     pub fn merge_ops<I: IntoIterator<Item = Op>>(&mut self, ops: I) {

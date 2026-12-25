@@ -56,6 +56,22 @@ export type Op =
   | { DeleteRow: { id: string; clock: VectorClock; actor: number } }
   | { DeleteColumn: { id: string; clock: VectorClock; actor: number } };
 
+/** One op tagged with the sheet it belongs to (the sync wire format). */
+export interface SheetOp {
+  sheet: string;
+  op: Op;
+}
+
+/** A sheet removed by `actor`. Peers remove it too. */
+export interface SheetDrop {
+  sheet: string;
+  drop: true;
+  actor: number;
+}
+
+/** Anything the sync server relays: a sheet-tagged op or a sheet removal. */
+export type WireMsg = SheetOp | SheetDrop;
+
 // Requests sent to the engine worker. Externally tagged with a `"type"` field,
 // matching `#[serde(tag = "type")]` on the Rust `Request` enum.
 export type Request =
@@ -103,7 +119,7 @@ export type Response =
   | { type: "Ok" }
   | { type: "Evaluated" }
   | { type: "OpsAccepted"; count: number }
-  | { type: "Outbox"; ops: Op[] }
+  | { type: "Outbox"; ops: WireMsg[] }
   | { type: "Cells"; cells: { cell: string; value: CellValue }[] }
   | { type: "Sheets"; sheets: string[]; active: string }
   | { type: "Graph"; nodes: string[]; edges: [string, string][] }

@@ -25,7 +25,7 @@ use tpt_lattice_core::{CellId, CellValue, GridState};
 use tpt_lattice_evaluator::{diff, three_way_merge, DiffKind, Evaluator, SheetSnapshot};
 use wasm_bindgen::prelude::*;
 
-use tpt_lattice_crdt::{ActorId, CrdtStore, Op};
+use tpt_lattice_crdt::{ActorId, CrdtStore, Op, VectorClock};
 
 mod plugin;
 
@@ -183,9 +183,9 @@ pub enum Response {
     OpsAccepted {
         count: usize,
     },
-    /// Locally-authored ops drained from the outbox.
+    /// Locally-authored ops drained from the synced sheets, each tagged with its sheet.
     Outbox {
-        ops: Vec<Op>,
+        ops: Vec<WireMsg>,
     },
     /// A materialized cell: its A1 address and current value.
     Cells {
@@ -369,6 +369,12 @@ struct State {
     versions: Vec<VersionEntry>,
     /// Branch sheets and their fork metadata, for "what-if" experimentation.
     branches: HashMap<String, BranchMeta>,
+    /// Actor id for sheets created on this replica.
+    actor: ActorId,
+    /// Messages for removed or renamed sheets, drained with the outbox.
+    retired: Vec<WireMsg>,
+    /// Last clock of each removed sheet name (see [`retire_sheet`]).
+    retired_clocks: HashMap<String, VectorClock>,
 }
 
 /// The engine handle exposed to JS. Wraps a map of sheets, each with its own
@@ -390,21 +396,18 @@ impl LatticeEngine {
 impl Default for LatticeEngine {
     fn default() -> Self {
         let mut sheets = HashMap::new();
-        sheets.insert(
-            "Sheet1".to_string(),
-            SheetState {
-                synced: true,
-                ..SheetState::default()
-            },
-        );
+        sheets.insert(DEFAULT_SHEET.to_string(), new_sheet(1, None, true));
         LatticeEngine {
             state: Mutex::new(State {
                 sheets,
-                active: "Sheet1".to_string(),
+                active: DEFAULT_SHEET.to_string(),
                 history: Vec::new(),
                 history_seq: 0,
                 versions: Vec::new(),
                 branches: HashMap::new(),
+                actor: 1,
+                retired: Vec::new(),
+                retired_clocks: HashMap::new(),
             }),
         }
     }
@@ -515,18 +518,63 @@ impl LatticeEngine {
                 }
             }
             Request::ApplyOps { ops } => {
-                let parsed: Result<Vec<Op>, _> =
-                    ops.iter().map(|text| serde_json::from_str::<Op>(text)).collect();
+                let parsed: Result<Vec<WireMsg>, String> =
+                    ops.iter().map(|text| parse_wire(text)).collect();
                 match parsed {
                     Ok(parsed) => {
+                        // A remote op may not write into a local branch: branch
+                        // names are private, so refuse rather than mix them.
+                        if let Some(clash) = parsed.iter().find_map(|m| match m {
+                            WireMsg::Op(e) if state.sheets.get(&e.sheet).is_some_and(|s| !s.synced) => {
+                                Some(e.sheet.clone())
+                            }
+                            _ => None,
+                        }) {
+                            return error_response(&format!("sheet '{clash}' is a local branch"));
+                        }
                         let count = parsed.len();
-                        // Remote ops always land in the home sheet, even while a
-                        // branch is the active sheet.
-                        let home = home_sheet(&state);
-                        let s = state.sheets.get_mut(&home).unwrap();
-                        s.crdt.merge_ops(parsed);
-                        // Re-materialize CRDT values into the evaluator for display.
-                        s.rematerialize();
+                        let mut touched: Vec<String> = Vec::new();
+                        for msg in parsed {
+                            match msg {
+                                WireMsg::Op(SheetOp { sheet, op }) => {
+                                    ensure_synced_sheet(&mut state, &sheet).crdt.apply(op);
+                                    if !touched.contains(&sheet) {
+                                        touched.push(sheet);
+                                    }
+                                }
+                                WireMsg::Drop { sheet, actor } => {
+                                    // Our own drops come back as echoes; they were
+                                    // applied when made, and a sheet recreated since
+                                    // must not be removed by its predecessor's echo.
+                                    let removable = actor != state.actor
+                                        && state.sheets.len() > 1
+                                        && state.sheets.get(&sheet).is_some_and(|s| s.synced);
+                                    if removable {
+                                        state.sheets.remove(&sheet);
+                                        state.branches.remove(&sheet);
+                                        if state.active == sheet {
+                                            state.active = state.sheets.keys().min().cloned().unwrap();
+                                        }
+                                        touched.retain(|n| *n != sheet);
+                                    }
+                                }
+                            }
+                        }
+                        // Re-materialize CRDT values into each touched evaluator.
+                        for name in &touched {
+                            if let Some(s) = state.sheets.get_mut(name) {
+                                s.rematerialize();
+                            }
+                        }
+                        // A change in one sheet can alter cross-sheet formulas in
+                        // any other, so re-evaluate every sheet with current views.
+                        let names: Vec<String> = state.sheets.keys().cloned().collect();
+                        for name in names {
+                            let views = all_sheet_views(&state, &name);
+                            let s = state.sheets.get_mut(&name).unwrap();
+                            s.engine.set_sheet_views(views);
+                            let _ = s.engine.evaluate();
+                        }
                         Response::OpsAccepted { count }
                     }
                     Err(e) => Response::Error {
@@ -535,32 +583,30 @@ impl LatticeEngine {
                 }
             }
             Request::Reset => {
+                // Clearing a synced sheet publishes deletes, so peers clear too.
                 let s = state.sheets.get_mut(&active).unwrap();
-                let synced = s.synced;
-                *s = SheetState {
-                    synced,
-                    ..SheetState::default()
-                };
+                for id in sheet_cell_ids(s) {
+                    let op = s.crdt.delete_cell(id);
+                    s.emit(op);
+                }
+                s.rematerialize();
                 Response::Ok
             }
             Request::Init { actor } => {
                 *state = State {
                     sheets: {
                         let mut m = HashMap::new();
-                        m.insert(
-                            "Sheet1".to_string(),
-                            SheetState {
-                                synced: true,
-                                ..SheetState::default_with_actor(actor)
-                            },
-                        );
+                        m.insert(DEFAULT_SHEET.to_string(), new_sheet(actor, None, true));
                         m
                     },
-                    active: "Sheet1".to_string(),
+                    active: DEFAULT_SHEET.to_string(),
                     history: Vec::new(),
                     history_seq: 0,
                     versions: Vec::new(),
                     branches: HashMap::new(),
+                    actor,
+                    retired: Vec::new(),
+                    retired_clocks: HashMap::new(),
                 };
                 Response::Ok
             }
@@ -578,9 +624,19 @@ impl LatticeEngine {
                 },
             },
             Request::TakeOutbox => {
-                let home = home_sheet(&state);
-                let s = state.sheets.get_mut(&home).unwrap();
-                let ops = std::mem::take(&mut s.outbox);
+                // Retired messages go first, so a recreated sheet's writes follow its drop.
+                let mut ops: Vec<WireMsg> = std::mem::take(&mut state.retired);
+                let mut names: Vec<String> = state.sheets.keys().cloned().collect();
+                names.sort();
+                for name in names {
+                    let s = state.sheets.get_mut(&name).unwrap();
+                    ops.extend(std::mem::take(&mut s.outbox).into_iter().map(|op| {
+                        WireMsg::Op(SheetOp {
+                            sheet: name.clone(),
+                            op,
+                        })
+                    }));
+                }
                 Response::Outbox { ops }
             }
             Request::ListCells => {
@@ -630,19 +686,22 @@ impl LatticeEngine {
                 if state.sheets.contains_key(&name) {
                     return error_response(&format!("sheet '{name}' already exists"));
                 }
-                state.sheets.insert(name.clone(), SheetState::default());
+                let seed = state.retired_clocks.get(&name).cloned();
+                let sheet = new_sheet(state.actor, seed.as_ref(), true);
+                state.sheets.insert(name.clone(), sheet);
                 Response::Ok
             }
             Request::DeleteSheet { name } => {
                 if state.sheets.len() <= 1 {
                     return error_response("cannot delete the last sheet");
                 }
-                if state.sheets.get(&name).is_some_and(|s| s.synced) {
-                    return error_response("cannot delete the synced sheet");
-                }
-                state.sheets.remove(&name);
+                let Some(sheet) = state.sheets.remove(&name) else {
+                    return error_response(&format!("no such sheet '{name}'"));
+                };
+                retire_sheet(&mut state, &name, sheet);
+                state.branches.remove(&name);
                 if state.active == name {
-                    state.active = state.sheets.keys().next().cloned().unwrap();
+                    state.active = state.sheets.keys().min().cloned().unwrap();
                 }
                 Response::Ok
             }
@@ -653,8 +712,30 @@ impl LatticeEngine {
                 if state.sheets.contains_key(&to) {
                     return error_response(&format!("sheet '{to}' already exists"));
                 }
-                let st = state.sheets.remove(&from).unwrap();
-                state.sheets.insert(to.clone(), st);
+                // Peers know sheets by name, so a rename is a copy under the new
+                // name followed by deletes under the old one.
+                let mut old = state.sheets.remove(&from).unwrap();
+                let synced = old.synced;
+                let engine = std::mem::replace(&mut old.engine, Evaluator::new());
+                retire_sheet(&mut state, &from, old);
+                let seed = state.retired_clocks.get(&to).cloned();
+                let mut moved = new_sheet(state.actor, seed.as_ref(), synced);
+                moved.engine = engine;
+                let mut ids: std::collections::HashSet<CellId> =
+                    moved.engine.iter_cells().into_iter().map(|(id, _)| id).collect();
+                ids.extend(moved.engine.list_formulas().into_iter().map(|(id, _)| id));
+                for id in ids {
+                    moved.publish_cell(id);
+                }
+                state.sheets.insert(to.clone(), moved);
+                if let Some(meta) = state.branches.remove(&from) {
+                    state.branches.insert(to.clone(), meta);
+                }
+                for meta in state.branches.values_mut() {
+                    if meta.parent == from {
+                        meta.parent = to.clone();
+                    }
+                }
                 if state.active == from {
                     state.active = to;
                 }
@@ -799,8 +880,13 @@ impl LatticeEngine {
                 };
                 let parent = meta.parent.clone();
                 let base = meta.base.clone();
-                let ours = state.sheets.get(&parent).unwrap().engine.snapshot();
-                let theirs = state.sheets.get(&name).unwrap().engine.snapshot();
+                let (Some(parent_sheet), Some(branch_sheet)) =
+                    (state.sheets.get(&parent), state.sheets.get(&name))
+                else {
+                    return error_response("the branch or its parent sheet no longer exists");
+                };
+                let ours = parent_sheet.engine.snapshot();
+                let theirs = branch_sheet.engine.snapshot();
                 let result = three_way_merge(&base, &ours, &theirs);
                 {
                     let p = state.sheets.get_mut(&parent).unwrap();
@@ -1020,15 +1106,130 @@ fn to_diff_cell_json(c: &tpt_lattice_evaluator::CellSnapshot) -> DiffCellJSON {
     }
 }
 
-/// The sheet that syncs with peers: the one flagged `synced`. Falls back to the
-/// active sheet for a state that has none flagged.
-fn home_sheet(state: &State) -> String {
+/// Sheet that bare (pre-multi-sheet) ops are applied to.
+const DEFAULT_SHEET: &str = "Sheet1";
+
+/// One CRDT op tagged with the sheet it belongs to. This is the sync wire format.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct SheetOp {
+    pub sheet: String,
+    pub op: Op,
+}
+
+/// One sync message: an op for a sheet, or the removal of a sheet.
+#[derive(Clone)]
+pub enum WireMsg {
+    Op(SheetOp),
+    /// `actor` removed `sheet`. Peers remove it too.
+    Drop { sheet: String, actor: ActorId },
+}
+
+/// Wire shape of [`WireMsg::Drop`].
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DropSheet {
+    sheet: String,
+    drop: bool,
+    actor: ActorId,
+}
+
+impl serde::Serialize for WireMsg {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            WireMsg::Op(env) => env.serialize(s),
+            WireMsg::Drop { sheet, actor } => DropSheet {
+                sheet: sheet.clone(),
+                drop: true,
+                actor: *actor,
+            }
+            .serialize(s),
+        }
+    }
+}
+
+fn valid_sheet_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 128
+}
+
+/// Parse one wire message. A bare `Op` (from clients that predate multi-sheet
+/// sync) is accepted and attributed to [`DEFAULT_SHEET`].
+fn parse_wire(text: &str) -> Result<WireMsg, String> {
+    if let Ok(env) = serde_json::from_str::<SheetOp>(text) {
+        if !valid_sheet_name(&env.sheet) {
+            return Err(format!("invalid sheet name {:?}", env.sheet));
+        }
+        return Ok(WireMsg::Op(env));
+    }
+    if let Ok(d) = serde_json::from_str::<DropSheet>(text) {
+        if d.drop {
+            if !valid_sheet_name(&d.sheet) {
+                return Err(format!("invalid sheet name {:?}", d.sheet));
+            }
+            return Ok(WireMsg::Drop {
+                sheet: d.sheet,
+                actor: d.actor,
+            });
+        }
+    }
+    serde_json::from_str::<Op>(text)
+        .map(|op| {
+            WireMsg::Op(SheetOp {
+                sheet: DEFAULT_SHEET.to_string(),
+                op,
+            })
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// A sheet built with the given actor. Synced sheets publish their edits; a
+/// seed clock keeps a recreated sheet's writes ahead of its earlier deletes.
+fn new_sheet(actor: ActorId, seed: Option<&VectorClock>, synced: bool) -> SheetState {
+    let mut s = SheetState::default_with_actor(actor);
+    s.synced = synced;
+    if let Some(clock) = seed {
+        s.crdt.seed_clock(clock);
+    }
+    s
+}
+
+/// Every cell id that holds a value or a formula in the sheet's CRDT.
+fn sheet_cell_ids(sheet: &SheetState) -> Vec<CellId> {
+    let mut ids: std::collections::HashSet<CellId> =
+        sheet.crdt.iter_cells().into_iter().map(|(id, _)| id).collect();
+    ids.extend(sheet.crdt.iter_formulas().into_iter().map(|(id, _)| id));
+    ids.into_iter().collect()
+}
+
+/// Get a synced sheet by name, creating it if a peer's op names one this
+/// replica does not have yet.
+fn ensure_synced_sheet<'a>(state: &'a mut State, name: &str) -> &'a mut SheetState {
+    if !state.sheets.contains_key(name) {
+        let seed = state.retired_clocks.get(name).cloned();
+        let sheet = new_sheet(state.actor, seed.as_ref(), true);
+        state.sheets.insert(name.to_string(), sheet);
+    }
+    state.sheets.get_mut(name).unwrap()
+}
+
+/// Remove a synced sheet from peers: queue its unsent ops, then a drop. Keeps its
+/// clock, so a later sheet with the same name starts ahead of its old writes.
+/// Unsynced sheets leave nothing behind.
+fn retire_sheet(state: &mut State, name: &str, mut sheet: SheetState) {
+    if !sheet.synced {
+        return;
+    }
+    for op in std::mem::take(&mut sheet.outbox) {
+        state.retired.push(WireMsg::Op(SheetOp {
+            sheet: name.to_string(),
+            op,
+        }));
+    }
+    state.retired.push(WireMsg::Drop {
+        sheet: name.to_string(),
+        actor: state.actor,
+    });
     state
-        .sheets
-        .iter()
-        .find(|(_, s)| s.synced)
-        .map(|(name, _)| name.clone())
-        .unwrap_or_else(|| state.active.clone())
+        .retired_clocks
+        .insert(name.to_string(), sheet.crdt.clock().clone());
 }
 
 /// Rebuild a sheet's CRDT from the evaluator's current cells, preserving the
@@ -1276,12 +1477,148 @@ mod wasm_tests {
             .contains("\"Number\":9"));
     }
 
+    /// Drain an engine's outbox as wire strings, ready for `ApplyOps`.
+    fn drain_wire(engine: &super::LatticeEngine) -> Vec<String> {
+        let outbox = engine.handle(r#"{"type":"TakeOutbox"}"#);
+        let parsed: serde_json::Value = serde_json::from_str(&outbox).unwrap();
+        parsed["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|op| op.to_string())
+            .collect()
+    }
+
+    fn apply_wire(engine: &super::LatticeEngine, ops: Vec<String>) {
+        let req = serde_json::json!({ "type": "ApplyOps", "ops": ops }).to_string();
+        let resp = engine.handle(&req);
+        assert!(resp.contains("OpsAccepted"), "apply failed: {resp}");
+    }
+
     #[wasm_bindgen_test]
-    fn synced_home_sheet_cannot_be_deleted() {
+    fn named_sheets_sync_to_peers() {
+        let author = super::LatticeEngine::new();
+        author.handle(r#"{"type":"Init","actor":1}"#);
+        author.handle(r#"{"type":"NewSheet","name":"Data"}"#);
+        author.handle(r#"{"type":"SelectSheet","name":"Data"}"#);
+        author.handle(r#"{"type":"SetCell","cell":"A1","value":{"Number":4}}"#);
+        let wire = drain_wire(&author);
+        assert!(wire.iter().any(|w| w.contains("\"sheet\":\"Data\"")), "{wire:?}");
+
+        // The peer has never heard of "Data": the op creates it.
+        let peer = super::LatticeEngine::new();
+        peer.handle(r#"{"type":"Init","actor":2}"#);
+        apply_wire(&peer, wire);
+        let sheets = peer.handle(r#"{"type":"ListSheets"}"#);
+        assert!(sheets.contains("Data"), "peer sheets: {sheets}");
+        peer.handle(r#"{"type":"SelectSheet","name":"Data"}"#);
+        assert!(peer
+            .handle(r#"{"type":"GetCell","cell":"A1"}"#)
+            .contains("\"Number\":4"));
+    }
+
+    #[wasm_bindgen_test]
+    fn deleting_a_sheet_clears_it_on_peers() {
+        let author = super::LatticeEngine::new();
+        author.handle(r#"{"type":"Init","actor":1}"#);
+        author.handle(r#"{"type":"NewSheet","name":"Data"}"#);
+        author.handle(r#"{"type":"SelectSheet","name":"Data"}"#);
+        author.handle(r#"{"type":"SetCell","cell":"A1","value":{"Number":4}}"#);
+        let peer = super::LatticeEngine::new();
+        peer.handle(r#"{"type":"Init","actor":2}"#);
+        apply_wire(&peer, drain_wire(&author));
+
+        author.handle(r#"{"type":"SelectSheet","name":"Sheet1"}"#);
+        author.handle(r#"{"type":"DeleteSheet","name":"Data"}"#);
+        apply_wire(&peer, drain_wire(&author));
+        // The tab is removed on the peer, not left behind empty.
+        let after = peer.handle(r#"{"type":"ListSheets"}"#);
+        assert!(after.contains("Sheet1"), "{after}");
+        assert!(!after.contains("\"Data\""), "peer still has Data: {after}");
+    }
+
+    #[wasm_bindgen_test]
+    fn own_drop_echo_does_not_remove_a_recreated_sheet() {
         let engine = super::LatticeEngine::new();
-        engine.handle(r#"{"type":"Fork","name":"b"}"#);
-        let resp = engine.handle(r#"{"type":"DeleteSheet","name":"Sheet1"}"#);
-        assert!(resp.contains("\"Error\""), "resp={resp}");
+        engine.handle(r#"{"type":"Init","actor":1}"#);
+        engine.handle(r#"{"type":"NewSheet","name":"Data"}"#);
+        engine.handle(r#"{"type":"DeleteSheet","name":"Data"}"#);
+        engine.handle(r#"{"type":"NewSheet","name":"Data"}"#);
+        // The server echoes this replica's own drop back after the recreation.
+        let drop = r#"{"sheet":"Data","drop":true,"actor":1}"#;
+        engine.handle(&serde_json::json!({ "type": "ApplyOps", "ops": [drop] }).to_string());
+        let after = engine.handle(r#"{"type":"ListSheets"}"#);
+        assert!(after.contains("\"Data\""), "recreated sheet was removed: {after}");
+    }
+
+    #[wasm_bindgen_test]
+    fn recreated_sheet_wins_over_its_old_deletes() {
+        let author = super::LatticeEngine::new();
+        author.handle(r#"{"type":"Init","actor":1}"#);
+        author.handle(r#"{"type":"NewSheet","name":"Data"}"#);
+        author.handle(r#"{"type":"SelectSheet","name":"Data"}"#);
+        author.handle(r#"{"type":"SetCell","cell":"A1","value":{"Number":1}}"#);
+        author.handle(r#"{"type":"SelectSheet","name":"Sheet1"}"#);
+        author.handle(r#"{"type":"DeleteSheet","name":"Data"}"#);
+        // Same name again, with a new value in the same cell.
+        author.handle(r#"{"type":"NewSheet","name":"Data"}"#);
+        author.handle(r#"{"type":"SelectSheet","name":"Data"}"#);
+        author.handle(r#"{"type":"SetCell","cell":"A1","value":{"Number":2}}"#);
+
+        let peer = super::LatticeEngine::new();
+        peer.handle(r#"{"type":"Init","actor":2}"#);
+        apply_wire(&peer, drain_wire(&author));
+        peer.handle(r#"{"type":"SelectSheet","name":"Data"}"#);
+        assert!(peer
+            .handle(r#"{"type":"GetCell","cell":"A1"}"#)
+            .contains("\"Number\":2"));
+    }
+
+    #[wasm_bindgen_test]
+    fn rename_moves_contents_on_peers() {
+        let author = super::LatticeEngine::new();
+        author.handle(r#"{"type":"Init","actor":1}"#);
+        author.handle(r#"{"type":"NewSheet","name":"Old"}"#);
+        author.handle(r#"{"type":"SelectSheet","name":"Old"}"#);
+        author.handle(r#"{"type":"SetCell","cell":"B2","value":{"Number":8}}"#);
+        let peer = super::LatticeEngine::new();
+        peer.handle(r#"{"type":"Init","actor":2}"#);
+        apply_wire(&peer, drain_wire(&author));
+
+        author.handle(r#"{"type":"RenameSheet","from":"Old","to":"New"}"#);
+        apply_wire(&peer, drain_wire(&author));
+        peer.handle(r#"{"type":"SelectSheet","name":"New"}"#);
+        assert!(peer
+            .handle(r#"{"type":"GetCell","cell":"B2"}"#)
+            .contains("\"Number\":8"));
+        let sheets = peer.handle(r#"{"type":"ListSheets"}"#);
+        assert!(!sheets.contains("\"Old\""), "peer still has Old: {sheets}");
+    }
+
+    #[wasm_bindgen_test]
+    fn cross_sheet_formula_updates_when_the_other_sheet_changes() {
+        let author = super::LatticeEngine::new();
+        author.handle(r#"{"type":"Init","actor":1}"#);
+        author.handle(r#"{"type":"NewSheet","name":"Data"}"#);
+        author.handle(r#"{"type":"SelectSheet","name":"Data"}"#);
+        author.handle(r#"{"type":"SetCell","cell":"A1","value":{"Number":2}}"#);
+        author.handle(r#"{"type":"SelectSheet","name":"Sheet1"}"#);
+        author.handle(r#"{"type":"SetFormula","cell":"A1","formula":"=Data!A1*10"}"#);
+        let peer = super::LatticeEngine::new();
+        peer.handle(r#"{"type":"Init","actor":2}"#);
+        apply_wire(&peer, drain_wire(&author));
+        peer.handle(r#"{"type":"Evaluate"}"#);
+        let got = peer.handle(r#"{"type":"GetCell","cell":"A1"}"#);
+        assert!(got.contains("\"Number\":20"), "peer Sheet1!A1 = {got}");
+
+        // Editing Data on the peer must flow into Sheet1's formula.
+        peer.handle(r#"{"type":"SelectSheet","name":"Data"}"#);
+        peer.handle(r#"{"type":"SetCell","cell":"A1","value":{"Number":5}}"#);
+        peer.handle(r#"{"type":"SelectSheet","name":"Sheet1"}"#);
+        peer.handle(r#"{"type":"Evaluate"}"#);
+        assert!(peer
+            .handle(r#"{"type":"GetCell","cell":"A1"}"#)
+            .contains("\"Number\":50"));
     }
 
     #[wasm_bindgen_test]

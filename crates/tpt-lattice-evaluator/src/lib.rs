@@ -149,7 +149,10 @@ impl Evaluator {
 fn collect_deps(expr: &Expr, out: &mut Vec<CellId>) -> Result<(), LatticeError> {
     match expr {
         Expr::CellRef(c) => {
-            if !out.contains(&c.id) {
+            // A sheet-qualified reference reads another sheet through the sheet
+            // views, which are refreshed on every evaluation. It is not an edge in
+            // this sheet's graph, and treating it as one fakes cycles.
+            if c.sheet.is_none() && !out.contains(&c.id) {
                 out.push(c.id);
             }
         }
@@ -283,6 +286,9 @@ impl Evaluator {
     /// cross-sheet references (`Sheet2!A1`). Pass an empty map to clear.
     pub fn set_sheet_views(&mut self, views: HashMap<String, HashMap<CellId, CellValue>>) {
         self.sheet_views = views;
+        // Another sheet may have changed, so any cross-sheet reference may now
+        // resolve differently.
+        self.mark_all_dirty();
     }
 
     fn mark_dirty(&mut self, id: CellId) {

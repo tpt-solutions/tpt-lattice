@@ -1,4 +1,4 @@
-import type { CellValue, DiffRow, MergeConflict, Op, Request, Response } from "../types";
+import type { CellValue, DiffRow, MergeConflict, Request, Response, WireMsg } from "../types";
 
 type Pending = (r: { ok: boolean; response?: Response; error?: string }) => void;
 
@@ -92,7 +92,7 @@ export class EngineClient {
   }
 
   /** Drain and return ops this replica has authored since the last call. */
-  async takeOutbox(): Promise<Op[]> {
+  async takeOutbox(): Promise<WireMsg[]> {
     const r = await this.send({ type: "TakeOutbox" });
     return r.type === "Outbox" ? r.ops : [];
   }
@@ -168,8 +168,8 @@ export class EngineClient {
    * Apply remote ops to the engine. Rejects if the engine reports an error, so
    * callers can surface a failed apply instead of silently diverging.
    */
-  async applyOps(ops: Op[]): Promise<void> {
-    const r = await this.send({ type: "ApplyOps", ops: ops.map((op) => JSON.stringify(op)) });
+  async applyOps(ops: WireMsg[]): Promise<void> {
+    const r = await this.send({ type: "ApplyOps", ops: ops.map((msg) => JSON.stringify(msg)) });
     if (r.type === "Error") throw new Error(r.message);
   }
 

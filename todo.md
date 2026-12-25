@@ -265,10 +265,7 @@ with the engine worker and `tpt_lattice_wasm_bg.wasm` asset. Run `npm run dev` t
 - [x] Make multi-sheet support real — engine (`tpt-lattice-wasm`) now holds a separate
        evaluator + CRDT per sheet with `NewSheet`/`DeleteSheet`/`RenameSheet`/`SelectSheet`/
        `ListSheets` requests; `SheetTabs` is wired to add/rename/delete/select and the frontend
-       caches per-sheet geometry/styles/formulas. *Caveat:* cross-sheet `Sheet1!A1` references
-       remain deferred (Phase 8), and collaborative sync broadcasts ops for the active sheet only
-       (multi-sheet sync needs sheet-scoped ops + server rooms-per-sheet), so this is "real"
-       multi-sheet for local use.
+       caches per-sheet geometry/styles/formulas. Named sheets now sync too (see Phase 16).
 - [x] Add row/column insert/delete UI, wired to the CRDT ops (`InsertRow`/`DeleteRow`/
       `InsertColumn`/`DeleteColumn` engine requests added in `tpt-lattice-wasm`)
 - [x] Fix formula bar to commit on blur (now commits on blur as well as Enter)
@@ -480,7 +477,16 @@ with the engine worker and `tpt_lattice_wasm_bg.wasm` asset. Run `npm run dev` t
 - [x] **Branches synced the wrong way.** `SyncClient` drained whichever sheet was active, and remote
       ops landed in the active sheet. So editing a branch published it to the room, and remote edits
       could land in a branch. Only the home sheet (`Sheet1`, flagged `synced`) now publishes and
-      receives ops. Branches and other sheets stay local, and a merge publishes through the home
-      sheet. The home sheet cannot be deleted. Covered by `branch_edits_stay_private_until_merged`,
-      `remote_ops_land_on_home_while_a_branch_is_active`, and `synced_home_sheet_cannot_be_deleted`.
-      Other named sheets still do not sync; that needs sheet-scoped ops if you want it.
+      receives ops. Branches stay private until merged, and a merge publishes through the home
+      sheet. Covered by `branch_edits_stay_private_until_merged` and
+      `remote_ops_land_on_home_while_a_branch_is_active`.
+- [x] **Named sheets did not sync.** Ops now carry a sheet name (`{"sheet", "op"}`), and a sheet
+      delete or rename sends a drop message, so peers remove the old tab. The server keeps one CRDT
+      store per sheet, capped at 256 per room. Bare ops from older clients map to `Sheet1`. Covered by
+      `named_sheets_sync_to_peers`, `deleting_a_sheet_clears_it_on_peers`,
+      `rename_moves_contents_on_peers`, `cross_sheet_formula_updates_when_the_other_sheet_changes`,
+      `snapshot_carries_every_sheet_under_its_name`, `drop_removes_a_sheet_and_survives_replay`, and
+      `sheet_count_is_capped_per_room`. Known gaps:
+      - Presence cursors are not per-sheet; cursor messages carry no sheet name.
+      - A new empty sheet is not published until its first write, so peers see the tab only once content arrives.
+      - Clients and server must upgrade together: an old client cannot parse the sheet envelopes.

@@ -556,6 +556,7 @@ export function App() {
   const deleteSheet = async (name: string) => {
     if (sheetNames().length <= 1) return;
     await engine.deleteSheet(name);
+    void sync?.publishLocal();
     const remaining = sheetNames().filter((n) => n !== name);
     setSheetNames(remaining);
     sheetCache.delete(name);
@@ -566,6 +567,7 @@ export function App() {
     const trimmed = to.trim();
     if (!trimmed || sheetNames().includes(trimmed)) return;
     await engine.renameSheet(from, trimmed);
+    void sync?.publishLocal();
     setSheetNames(sheetNames().map((n) => (n === from ? trimmed : n)));
     if (sheetCache.has(from)) {
       const v = sheetCache.get(from)!;
@@ -579,6 +581,10 @@ export function App() {
   const refreshSheets = async () => {
     const { sheets } = await engine.listSheets();
     setSheetNames(sheets);
+    // Forget cached view state for sheets that a peer or a rename removed.
+    for (const name of [...sheetCache.keys()]) {
+      if (!sheets.includes(name)) sheetCache.delete(name);
+    }
     if (!sheets.includes(activeSheet())) {
       await switchSheet(sheets[0]);
     }
@@ -716,8 +722,15 @@ export function App() {
     sync = new SyncClient({
       url: SYNC_URL,
       engine,
-      onRemoteOp: (op) => {
-        const cell = decodeOpCell(op);
+      onRemoteOp: (msg) => {
+        // A peer may have created this sheet; the tab list has to learn about it.
+        if (!sheetNames().includes(msg.sheet)) {
+          void refreshSheets();
+          return;
+        }
+        // Edits to another sheet change nothing on screen.
+        if (msg.sheet !== activeSheet()) return;
+        const cell = decodeOpCell(msg.op);
         if (cell) {
           const k = key(cell.col, cell.row);
           setRemoteChanged((s) => {
@@ -728,6 +741,9 @@ export function App() {
           window.setTimeout(() => clearRemote(k), 6000);
         }
         scheduleRefresh();
+      },
+      onRemoteSheets: () => {
+        void refreshSheets();
       },
       onRemoteCursor: (actor, cell) => {
         setRemoteCursors((prev) => {
