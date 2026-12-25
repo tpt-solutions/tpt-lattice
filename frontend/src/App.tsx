@@ -1,4 +1,4 @@
-import { createEffect, createSignal, onMount } from "solid-js";
+import { createEffect, createMemo, createSignal, onMount } from "solid-js";
 import { createStore } from "solid-js/store";
 import { EngineClient } from "./engine/engineClient";
 import { Grid } from "./grid/Grid";
@@ -97,7 +97,7 @@ export function App() {
   let clipboard: ClipCell[] = [];
   let clipboardAnchor = { col: 0, row: 0 };
 
-  // Remote presence cursors: actor id -> { cell, color }.
+  // Remote presence cursors: actor id -> { cell, sheet, color }.
   const CURSOR_COLORS = [
     "#ef4444",
     "#f59e0b",
@@ -110,9 +110,17 @@ export function App() {
   ];
   const colorFor = (actor: number) =>
     CURSOR_COLORS[((actor % CURSOR_COLORS.length) + CURSOR_COLORS.length) % CURSOR_COLORS.length];
-  const [remoteCursors, setRemoteCursors] = createSignal<Map<number, { cell: string; color: string }>>(
-    new Map(),
-  );
+  const [remoteCursors, setRemoteCursors] = createSignal<
+    Map<number, { cell: string; sheet: string; color: string }>
+  >(new Map());
+  // Only peers on the sheet being viewed show a cursor.
+  const visibleCursors = createMemo(() => {
+    const out = new Map<number, { cell: string; color: string }>();
+    for (const [actor, v] of remoteCursors()) {
+      if (v.sheet === activeSheet()) out.set(actor, { cell: v.cell, color: v.color });
+    }
+    return out;
+  });
   let lastCursorCell = "";
   let cursorThrottle: number | undefined;
   const broadcastCursor = (cell: string) => {
@@ -120,7 +128,7 @@ export function App() {
     if (cursorThrottle) return;
     cursorThrottle = window.setTimeout(() => {
       cursorThrottle = undefined;
-      sync?.sendCursor(lastCursorCell);
+      sync?.sendCursor(lastCursorCell, activeSheet());
     }, 60);
   };
 
@@ -544,6 +552,8 @@ export function App() {
     setStore("cells", {});
     bumpRev();
     await evaluateAndRefresh();
+    // Tell peers which sheet we are on now, so they show our cursor here.
+    broadcastCursor(toA1(store.active.col, store.active.row));
   };
 
   const addSheet = async () => {
@@ -745,10 +755,10 @@ export function App() {
       onRemoteSheets: () => {
         void refreshSheets();
       },
-      onRemoteCursor: (actor, cell) => {
+      onRemoteCursor: (actor, cell, sheet) => {
         setRemoteCursors((prev) => {
           const n = new Map(prev);
-          n.set(actor, { cell, color: colorFor(actor) });
+          n.set(actor, { cell, sheet, color: colorFor(actor) });
           return n;
         });
       },
@@ -828,7 +838,7 @@ export function App() {
         onContextMenu={openContextMenu}
         remote={onRemoteChanged}
         find={findMatches}
-        cursors={remoteCursors}
+        cursors={visibleCursors}
         freezeCols={freezeCols}
         freezeRows={freezeRows}
       />

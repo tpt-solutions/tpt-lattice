@@ -121,6 +121,32 @@ describe("SyncClient", () => {
     expect(norm(b.applied)).toEqual(norm(a.applied));
   });
 
+  it("a remote cursor reports the sheet it is on", async () => {
+    const a = new FakeEngine();
+    a.init(1);
+    const b = new FakeEngine();
+    b.init(2);
+    const seen: [number, string, string][] = [];
+    const sa = new SyncClient({ url: "ws://x", engine: a as unknown as EngineClient });
+    new SyncClient({
+      url: "ws://x",
+      engine: b as unknown as EngineClient,
+      onRemoteCursor: (actor, cell, sheet) => {
+        seen.push([actor, cell, sheet]);
+      },
+    });
+    await flush();
+
+    sa.sendCursor("B2", "Data");
+    await flush();
+    expect(seen).toEqual([[sa.actor, "B2", "Data"]]);
+
+    // A cursor from a client that predates sheets belongs to Sheet1.
+    hub.broadcast(null as unknown as FakeWebSocket, JSON.stringify({ type: "cursor", cell: "C3", actor: 99 }));
+    await flush();
+    expect(seen[1]).toEqual([99, "C3", "Sheet1"]);
+  });
+
   it("a late joiner catches up via server history replay", async () => {
     const a = new FakeEngine();
     a.init(1);

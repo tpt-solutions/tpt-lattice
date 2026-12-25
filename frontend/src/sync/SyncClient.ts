@@ -10,8 +10,8 @@ export interface SyncClientOptions {
   onRemoteOp?: (msg: SheetOp) => void;
   /** Called after a remote peer removes a sheet, so the tab list can refresh. */
   onRemoteSheets?: () => void;
-  /** Called when a remote peer moves its cursor: `(actor, cell)`. */
-  onRemoteCursor?: (actor: number, cell: string) => void;
+  /** Called when a remote peer moves its cursor: `(actor, cell, sheet)`. */
+  onRemoteCursor?: (actor: number, cell: string, sheet: string) => void;
   /** Replica actor id. If omitted, a random one is generated. */
   actor?: number;
 }
@@ -43,7 +43,7 @@ export class SyncClient {
   private closed = false;
   /** Presence id assigned by the server on connect (falls back to `actor`). */
   private presenceId?: number;
-  private remoteCursorCbs: ((actor: number, cell: string) => void)[] = [];
+  private remoteCursorCbs: ((actor: number, cell: string, sheet: string) => void)[] = [];
 
   constructor(private opts: SyncClientOptions) {
     this.actor = opts.actor ?? randomActor();
@@ -110,14 +110,14 @@ export class SyncClient {
   }
 
   /** Register a callback for remote presence-cursor updates. */
-  onRemoteCursor(cb: (actor: number, cell: string) => void) {
+  onRemoteCursor(cb: (actor: number, cell: string, sheet: string) => void) {
     this.remoteCursorCbs.push(cb);
   }
 
-  /** Broadcast the local user's active cell to peers. */
-  sendCursor(cell: string) {
+  /** Broadcast the local user's active cell and sheet to peers. */
+  sendCursor(cell: string, sheet: string) {
     const actor = this.presenceId ?? this.actor;
-    this.rawSend({ type: "cursor", cell, actor });
+    this.rawSend({ type: "cursor", cell, actor, sheet });
   }
 
   private onMessage(e: MessageEvent) {
@@ -144,7 +144,10 @@ export class SyncClient {
     if (m && m.type === "cursor" && typeof m.actor === "number" && typeof m.cell === "string") {
       // Ignore our own echoed cursor (the server broadcasts to all peers).
       if (m.actor !== (this.presenceId ?? this.actor)) {
-        for (const cb of this.remoteCursorCbs) cb(m.actor, m.cell);
+        // A cursor without a sheet comes from a client that predates sheets.
+        const sheet = typeof m.sheet === "string" ? m.sheet : "Sheet1";
+        this.opts.onRemoteCursor?.(m.actor, m.cell, sheet);
+        for (const cb of this.remoteCursorCbs) cb(m.actor, m.cell, sheet);
       }
       return;
     }
