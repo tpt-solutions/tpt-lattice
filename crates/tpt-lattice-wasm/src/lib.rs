@@ -1071,6 +1071,39 @@ mod wasm_tests {
     }
 
     #[wasm_bindgen_test]
+    fn merge_publishes_ops_that_reach_peers() {
+        let engine = super::LatticeEngine::new();
+        engine.handle(r#"{"type":"Init","actor":1}"#);
+        engine.handle(r#"{"type":"SetCell","cell":"A1","value":{"Number":1}}"#);
+        engine.handle(r#"{"type":"Fork","name":"b"}"#);
+        engine.handle(r#"{"type":"SelectSheet","name":"b"}"#);
+        engine.handle(r#"{"type":"SetCell","cell":"A2","value":{"Number":7}}"#);
+        engine.handle(r#"{"type":"SelectSheet","name":"Sheet1"}"#);
+        engine.handle(r#"{"type":"TakeOutbox"}"#); // discard the pre-merge edits
+        let merged = engine.handle(r#"{"type":"MergeBranch","name":"b"}"#);
+        assert!(merged.contains("\"Ok\"") || merged.contains("conflicts"), "merged={merged}");
+        let got = engine.handle(r#"{"type":"GetCell","cell":"A2"}"#);
+        assert!(got.contains("\"Number\":7"), "parent after merge: {got}");
+
+        let outbox = engine.handle(r#"{"type":"TakeOutbox"}"#);
+        let parsed: serde_json::Value = serde_json::from_str(&outbox).unwrap();
+        let texts: Vec<String> = parsed["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|op| op.to_string())
+            .collect();
+        assert!(!texts.is_empty(), "merge sent no ops: {outbox}");
+
+        let peer = super::LatticeEngine::new();
+        peer.handle(r#"{"type":"Init","actor":2}"#);
+        peer.handle(&serde_json::json!({ "type": "ApplyOps", "ops": texts }).to_string());
+        peer.handle(r#"{"type":"Evaluate"}"#);
+        let seen = peer.handle(r#"{"type":"GetCell","cell":"A2"}"#);
+        assert!(seen.contains("\"Number\":7"), "peer sees {seen}");
+    }
+
+    #[wasm_bindgen_test]
     fn evaluator_core_math() {
         let mut e = Evaluator::new();
         e.set_value(CellId::from_a1("A1"), CellValue::Number(21.0));
