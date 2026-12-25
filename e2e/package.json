@@ -1,0 +1,12 @@
+{
+  "name": "tpt-lattice-e2e",
+  "private": true,
+  "type": "module",
+  "description": "Browser end-to-end checks for the collaborative sync path",
+  "scripts": {
+    "test": "node sync-e2e.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.1"
+  }
+}
