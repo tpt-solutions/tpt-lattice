@@ -275,6 +275,9 @@ struct SheetState {
     engine: Evaluator,
     crdt: CrdtStore,
     outbox: Vec<Op>,
+    /// True only for the home sheet, the one document that syncs with peers.
+    /// Every other sheet, including branches, is private until merged.
+    synced: bool,
 }
 
 impl Default for SheetState {
@@ -285,11 +288,20 @@ impl Default for SheetState {
             engine,
             crdt: CrdtStore::new(1),
             outbox: Vec::new(),
+            synced: false,
         }
     }
 }
 
 impl SheetState {
+    /// Queue a locally authored op for sync. Edits on unsynced sheets stay local,
+    /// so they never reach peers and never accumulate in an undrained outbox.
+    fn emit(&mut self, op: Op) {
+        if self.synced {
+            self.outbox.push(op);
+        }
+    }
+
     /// Rebuild the evaluator from the CRDT's materialized cells (used after any
     /// structural edit or remote op merge, since those shift/rewrite content).
     /// Formula cells are restored as formulas and then evaluated, so they stay
@@ -316,7 +328,7 @@ impl SheetState {
         } else {
             self.crdt.write_cell(id, value, formula)
         };
-        self.outbox.push(op);
+        self.emit(op);
     }
 }
 
@@ -378,7 +390,13 @@ impl LatticeEngine {
 impl Default for LatticeEngine {
     fn default() -> Self {
         let mut sheets = HashMap::new();
-        sheets.insert("Sheet1".to_string(), SheetState::default());
+        sheets.insert(
+            "Sheet1".to_string(),
+            SheetState {
+                synced: true,
+                ..SheetState::default()
+            },
+        );
         LatticeEngine {
             state: Mutex::new(State {
                 sheets,
@@ -428,7 +446,7 @@ impl LatticeEngine {
                     let s = state.sheets.get_mut(&active).unwrap();
                     s.engine.set_value(id, value.clone());
                     let op = s.crdt.set_cell(id, value);
-                    s.outbox.push(op);
+                    s.emit(op);
                     Response::Ok
                 }
                 Err(e) => Response::Error {
@@ -502,7 +520,10 @@ impl LatticeEngine {
                 match parsed {
                     Ok(parsed) => {
                         let count = parsed.len();
-                        let s = state.sheets.get_mut(&active).unwrap();
+                        // Remote ops always land in the home sheet, even while a
+                        // branch is the active sheet.
+                        let home = home_sheet(&state);
+                        let s = state.sheets.get_mut(&home).unwrap();
                         s.crdt.merge_ops(parsed);
                         // Re-materialize CRDT values into the evaluator for display.
                         s.rematerialize();
@@ -515,14 +536,24 @@ impl LatticeEngine {
             }
             Request::Reset => {
                 let s = state.sheets.get_mut(&active).unwrap();
-                *s = SheetState::default();
+                let synced = s.synced;
+                *s = SheetState {
+                    synced,
+                    ..SheetState::default()
+                };
                 Response::Ok
             }
             Request::Init { actor } => {
                 *state = State {
                     sheets: {
                         let mut m = HashMap::new();
-                        m.insert("Sheet1".to_string(), SheetState::default_with_actor(actor));
+                        m.insert(
+                            "Sheet1".to_string(),
+                            SheetState {
+                                synced: true,
+                                ..SheetState::default_with_actor(actor)
+                            },
+                        );
                         m
                     },
                     active: "Sheet1".to_string(),
@@ -537,7 +568,7 @@ impl LatticeEngine {
                 Ok(id) => {
                     let s = state.sheets.get_mut(&active).unwrap();
                     let op = s.crdt.delete_cell(id);
-                    s.outbox.push(op);
+                    s.emit(op);
                     // Re-materialize the evaluator from the CRDT.
                     s.rematerialize();
                     Response::Ok
@@ -547,7 +578,8 @@ impl LatticeEngine {
                 },
             },
             Request::TakeOutbox => {
-                let s = state.sheets.get_mut(&active).unwrap();
+                let home = home_sheet(&state);
+                let s = state.sheets.get_mut(&home).unwrap();
                 let ops = std::mem::take(&mut s.outbox);
                 Response::Outbox { ops }
             }
@@ -565,7 +597,7 @@ impl LatticeEngine {
             Request::InsertRow { index } => {
                 let s = state.sheets.get_mut(&active).unwrap();
                 for op in s.crdt.insert_row_at(index) {
-                    s.outbox.push(op);
+                    s.emit(op);
                 }
                 s.rematerialize();
                 Response::Ok
@@ -573,7 +605,7 @@ impl LatticeEngine {
             Request::DeleteRow { index } => {
                 let s = state.sheets.get_mut(&active).unwrap();
                 for op in s.crdt.delete_row_at(index) {
-                    s.outbox.push(op);
+                    s.emit(op);
                 }
                 s.rematerialize();
                 Response::Ok
@@ -581,7 +613,7 @@ impl LatticeEngine {
             Request::InsertColumn { index } => {
                 let s = state.sheets.get_mut(&active).unwrap();
                 for op in s.crdt.insert_column_at(index) {
-                    s.outbox.push(op);
+                    s.emit(op);
                 }
                 s.rematerialize();
                 Response::Ok
@@ -589,7 +621,7 @@ impl LatticeEngine {
             Request::DeleteColumn { index } => {
                 let s = state.sheets.get_mut(&active).unwrap();
                 for op in s.crdt.delete_column_at(index) {
-                    s.outbox.push(op);
+                    s.emit(op);
                 }
                 s.rematerialize();
                 Response::Ok
@@ -604,6 +636,9 @@ impl LatticeEngine {
             Request::DeleteSheet { name } => {
                 if state.sheets.len() <= 1 {
                     return error_response("cannot delete the last sheet");
+                }
+                if state.sheets.get(&name).is_some_and(|s| s.synced) {
+                    return error_response("cannot delete the synced sheet");
                 }
                 state.sheets.remove(&name);
                 if state.active == name {
@@ -749,6 +784,7 @@ impl LatticeEngine {
                         engine: fork_engine,
                         crdt: fork_crdt,
                         outbox: Vec::new(),
+                        synced: false,
                     },
                 );
                 state
@@ -857,7 +893,7 @@ pub fn set_cells_json(engine: &LatticeEngine, cells_json: &str) -> String {
             } else {
                 s.crdt.set_cell(id, value)
             };
-            s.outbox.push(op);
+            s.emit(op);
         }
     }
     serde_json::to_string(&Response::Ok).unwrap()
@@ -871,6 +907,7 @@ impl SheetState {
             engine,
             crdt: CrdtStore::new(actor),
             outbox: Vec::new(),
+            synced: false,
         }
     }
 }
@@ -949,7 +986,7 @@ fn restore_snapshot(sheet: &mut SheetState, snap: &Snapshot) {
         .collect();
     for id in stale {
         let op = sheet.crdt.delete_cell(id);
-        sheet.outbox.push(op);
+        sheet.emit(op);
     }
     for id in &target {
         let value = sheet.engine.get_value(*id);
@@ -981,6 +1018,17 @@ fn to_diff_cell_json(c: &tpt_lattice_evaluator::CellSnapshot) -> DiffCellJSON {
         },
         formula: c.formula.clone(),
     }
+}
+
+/// The sheet that syncs with peers: the one flagged `synced`. Falls back to the
+/// active sheet for a state that has none flagged.
+fn home_sheet(state: &State) -> String {
+    state
+        .sheets
+        .iter()
+        .find(|(_, s)| s.synced)
+        .map(|(name, _)| name.clone())
+        .unwrap_or_else(|| state.active.clone())
 }
 
 /// Rebuild a sheet's CRDT from the evaluator's current cells, preserving the
@@ -1185,6 +1233,55 @@ mod wasm_tests {
         peer.handle(r#"{"type":"Evaluate"}"#);
         let got = peer.handle(r#"{"type":"GetCell","cell":"A2"}"#);
         assert!(got.contains("\"Number\":15"), "peer formula is static: {got}");
+    }
+
+    #[wasm_bindgen_test]
+    fn branch_edits_stay_private_until_merged() {
+        let engine = super::LatticeEngine::new();
+        engine.handle(r#"{"type":"Init","actor":1}"#);
+        engine.handle(r#"{"type":"SetCell","cell":"A1","value":{"Number":1}}"#);
+        engine.handle(r#"{"type":"Fork","name":"b"}"#);
+        engine.handle(r#"{"type":"TakeOutbox"}"#); // drain the home edit
+        engine.handle(r#"{"type":"SelectSheet","name":"b"}"#);
+        engine.handle(r#"{"type":"SetCell","cell":"A2","value":{"Number":7}}"#);
+        engine.handle(r#"{"type":"SelectSheet","name":"Sheet1"}"#);
+        let outbox = engine.handle(r#"{"type":"TakeOutbox"}"#);
+        assert!(outbox.contains("\"ops\":[]"), "branch edit leaked: {outbox}");
+    }
+
+    #[wasm_bindgen_test]
+    fn remote_ops_land_on_home_while_a_branch_is_active() {
+        let engine = super::LatticeEngine::new();
+        engine.handle(r#"{"type":"Init","actor":1}"#);
+        engine.handle(r#"{"type":"Fork","name":"b"}"#);
+        engine.handle(r#"{"type":"SelectSheet","name":"b"}"#);
+
+        let mut peer = tpt_lattice_crdt::CrdtStore::new(2);
+        let op = peer.set_cell(CellId::from_a1("B1"), CellValue::Number(9.0));
+        let apply = serde_json::json!({
+            "type": "ApplyOps",
+            "ops": [serde_json::to_string(&op).unwrap()]
+        })
+        .to_string();
+        engine.handle(&apply);
+
+        // The branch is untouched; the home sheet has the peer's cell.
+        assert!(engine
+            .handle(r#"{"type":"GetCell","cell":"B1"}"#)
+            .contains("\"Empty\""));
+        engine.handle(r#"{"type":"SelectSheet","name":"Sheet1"}"#);
+        engine.handle(r#"{"type":"Evaluate"}"#);
+        assert!(engine
+            .handle(r#"{"type":"GetCell","cell":"B1"}"#)
+            .contains("\"Number\":9"));
+    }
+
+    #[wasm_bindgen_test]
+    fn synced_home_sheet_cannot_be_deleted() {
+        let engine = super::LatticeEngine::new();
+        engine.handle(r#"{"type":"Fork","name":"b"}"#);
+        let resp = engine.handle(r#"{"type":"DeleteSheet","name":"Sheet1"}"#);
+        assert!(resp.contains("\"Error\""), "resp={resp}");
     }
 
     #[wasm_bindgen_test]

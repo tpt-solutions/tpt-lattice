@@ -468,15 +468,19 @@ with the engine worker and `tpt_lattice_wasm_bg.wasm` asset. Run `npm run dev` t
 - [x] **Coordinate fallback.** `TPT_LATTICE_REQUIRE_ADDR=1` rejects cell writes and deletes without a
       stable `addr`. Off by default so older clients keep working. Turn it on once every client sends
       addresses.
-- [ ] **Resumable snapshot delivery.** A client that falls more than 16,384 messages behind is
-      disconnected and resyncs from the snapshot on reconnect. The resync is now cheap thanks to
-      compaction, and no data is lost. Replacing this with per-connection queues would avoid the
-      reconnect but lets a slow client grow server memory without bound. Decide on a cap first
-      (for example, drop the connection past N queued messages instead of at the hub's lag point).
+- [x] **Resumable snapshot delivery: decided against.** A client that falls more than 16,384 messages
+      behind is disconnected and resyncs from the snapshot on reconnect. Compaction keeps that snapshot
+      small, and nothing is lost. Per-connection queues would trade that for unbounded server memory.
+      Revisit with version-vector delta sync only if snapshots become large.
 - [x] **Formulas did not sync as formulas.** The CRDT stored only evaluated values, and a remote op
       rebuilt the evaluator from them, which also dropped the replica's own formulas. `SetCell` now
       carries the formula source; peers restore it and evaluate. Covered by
       `formula_travels_with_value_and_is_cleared_by_overwrite`, `remote_ops_keep_local_formulas`,
       `formulas_sync_as_live_formulas`, and the e2e formula check.
-- [ ] **Branches do not sync.** `Fork` rebuilds the branch CRDT without publishing ops. Merges do
-      publish, so only the merged result reaches peers.
+- [x] **Branches synced the wrong way.** `SyncClient` drained whichever sheet was active, and remote
+      ops landed in the active sheet. So editing a branch published it to the room, and remote edits
+      could land in a branch. Only the home sheet (`Sheet1`, flagged `synced`) now publishes and
+      receives ops. Branches and other sheets stay local, and a merge publishes through the home
+      sheet. The home sheet cannot be deleted. Covered by `branch_edits_stay_private_until_merged`,
+      `remote_ops_land_on_home_while_a_branch_is_active`, and `synced_home_sheet_cannot_be_deleted`.
+      Other named sheets still do not sync; that needs sheet-scoped ops if you want it.
