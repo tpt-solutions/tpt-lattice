@@ -16,4 +16,4 @@ calamine = { workspace = true }
 # Direct xlsx (OOXML zip) access for merged cells and per-cell styles, which
 # `calamine` does not surface. Both are already in the lockfile via calamine.
 zip = "9.1"
-quick-xml = "0.42"
+quick-xml = "0.43"
