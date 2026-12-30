@@ -17,7 +17,7 @@
     "format": "prettier --write ."
   },
   "dependencies": {
-    "solid-js": "^1.9.21"
+    "solid-js": "^2.0.6"
   },
   "overrides": {
     "parse5": "^8.1.1"
